@@ -68,6 +68,7 @@ static std::string writeWarmInput(int T, int A) {
 
 // one input, loaded: the whole fold. warm: the same launches on a synthetic input, nothing printed or
 // written - every weight conversion, cuBLAS plan and kernel module loaded while the real input is exported
+static LF_TLS bool embeddingsOnly = false;
 struct Opts { std::string dir, oracle, out; uint64_t seed; SamplerSettings sampler; bool profile; bool stepsGiven = false;
               int passes = 0; };     // (--passes=N: the trunk's passes; 0 the bundle's, meta/loops + 1, else 4)
 // --frames=DIR: the trunk's contact map (contacts-00-of-01.u8, a byte a pair) and every sampler step's
@@ -341,6 +342,20 @@ static int foldInput(const Opts& o, bool warm) {
   if (zi) { CK(cudaFree(zi)); zi = nullptr; }
   for (float* p : { ziRows, ziCols, sTok }) if (p) CK(cudaFree(p));
   if (tight) releaseScratch();
+  if (embeddingsOnly && !warm) {
+    // The EF2 trunk updates only z. Export s_inputs under its own name.
+    size_t n = (size_t)T * T * C;
+    writeNpy(out + "_single_inputs.npy", download(sInputs, (size_t)T * Si), {(size_t)T, (size_t)Si});
+    std::vector<float> pair(n);
+    if (EF2_Z16) {
+      std::vector<__nv_bfloat16> packed(n);
+      CK(cudaMemcpy(packed.data(), z, n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+      for (size_t i = 0; i < n; ++i) pair[i] = __bfloat162float(packed[i]);
+    } else CK(cudaMemcpy(pair.data(), z, n * sizeof(float), cudaMemcpyDeviceToHost));
+    writeNpy(out + "_pair_embeddings.npy", pair, {(size_t)T, (size_t)T, (size_t)C});
+    CK(cudaFree(z)); CK(cudaFree(sInputs));
+    return 0;
+  }
   // the page's contact map off the trunk's distogram (webgpu/esmfold2/distogram.js: the softmax mass
   // under each pair's threshold, the bins the exporter counted) - for the confidences file, and with
   // --frames tapped to the page before the sampler runs, as the page shows its own
@@ -524,6 +539,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--fold-bundle=", 14)) foldBundle = argv[i] + 14;
     else if (!strncmp(argv[i], "--esmc-bundle=", 14)) esmcBundle = argv[i] + 14;
     else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;
+    else if (!strcmp(argv[i], "--embeddings-only")) embeddingsOnly = true;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
     else if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact")) {}   // (above)
     else if (!strcmp(argv[i], "--wait-input")) waitInput = true;     // start up while the input is still being exported
@@ -544,6 +560,10 @@ static int foldMain(int argc, char** argv) {
     else if (inputsWindowFlag(argv[i])) {}                             // --inputs-window=128: biohub's (the default); 0: dense
     else if (msaDrawFlag(argv[i])) {}                                  // --msa-draw=slot|native (msa.cuh)
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
+  }
+  if (embeddingsOnly && (mg::WORLD > 1 || !serveDir.empty() || !FRAMES_DIR.empty() || !oracle.empty() || out == "/dev/null")) {
+    fprintf(stderr, "--embeddings-only requires a single local job, fixed passes and an output prefix\n");
+    return 1;
   }
   if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
   // the float32 path held to an oracle holds the atom attention in float32 too (atoms.cuh's ATOM_BF16): the oracles are

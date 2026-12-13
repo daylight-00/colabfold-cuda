@@ -371,6 +371,7 @@ static LF_TLS bool RAW_CONFIDENCES = false;
 // --tolerance=<A>: the page's early stop (shared/af2/model/recycle-convergence.js, ColabFold's compute_tol) -
 // after each pass from the second on, the RMS change of every C-alpha pair distance against the last pass,
 // over the sequence mask; the fold stops when it is strictly below this. 0 runs every pass.
+static LF_TLS bool embeddingsOnly = false;
 static LF_TLS double TOLERANCE = 0;
 static double caPairChange(const std::vector<float>& a, const std::vector<float>& b, const std::vector<float>& mask, int L) {
   double sum = 0, weights = 0;
@@ -529,6 +530,12 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       checkOracle("evoformer pair", t.pair, pairs * 128, "o/full/pair");
       checkOracle("single", single, (size_t)L * 384, "o/full/single");
     }
+    // Recycled coordinates require the structure module on earlier passes.
+    if (embeddingsOnly && !warm && pass + 1 == passes) {
+      writeNpy(out + "_single_embeddings.npy", download(single, (size_t)L * 384), {(size_t)L, 384});
+      writeNpy(out + "_pair_embeddings.npy", download(pairOut, pairs * 128), {(size_t)L, (size_t)L, 128});
+      return;
+    }
     memReport("evoformer"); so = structureModule(single, pairOut, L, positionScale);
     // (on a card short of room its pair-sized buffers given back - read by nothing past it, and the next pass's
     // triangle wants the room: 8.5 GB of point attention at 4,080 residues)
@@ -584,7 +591,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   // A fold at a shape the process has not folded runs pass 0 slowly on the host (its scratch grows, synchronously), so
   // nothing hides a capture there: such a fold runs pass 1 too and captures while the GPU runs THAT, one replay fewer.
   // (Was: 8 passes and up, a capture at pass 1 measured against a cold fold.)
-  bool graphs = oracle.empty() && (passes >= 2 || warm);
+  bool graphs = !embeddingsOnly && oracle.empty() && (passes >= 2 || warm);
   static LF_TLS std::array<int, 6> lastShape{};
   const std::array<int, 6> shape{ t.L, t.N, t.E, t.T, templates, (int)multimer };
   const int capturePass = warm || shape == lastShape ? 0 : 1;
@@ -717,6 +724,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     if (tight) releaseScratch({ "emb.dgram", "emb.dgl", "emb.prevln", "emb.rel", "emb.rell", "emb.tmp", "emb.extraFeat" });
     if (!graphs || tight || pass <= capturePass) {
       rest(check, pass);
+      if (embeddingsOnly && !warm && pass + 1 == passes) break;
       if (graphs && !tight && pass == capturePass && pass + 1 < std::max(passes, 2) && !graph) capture();   // (while the GPU runs it)
       tapPass(pass);
       if (settled(pass)) break;
@@ -735,6 +743,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     if (graph) CK(cudaGraphExecDestroy(graph));
     SLOT_CAPTURED.clear();      // (no graph holds them now: a later fold short of room may give them back)
   };
+  if (embeddingsOnly && !warm) { release(); return 0; }
   if (warm) {
     if (!AF2_TIGHT && paeLogits) {
       float* paeF = scratch<float>("tap.pae", pairs); float* tmF = scratch<float>("tap.tm", pairs);
@@ -904,6 +913,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--bundle=", 9)) bundleDir = argv[i] + 9;      // the page's published bundle, as it is,
     else if (!strncmp(argv[i], "--delta=", 8)) deltaDir = argv[i] + 8;        // models 2-5: their delta on model 1
     else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;
+    else if (!strcmp(argv[i], "--embeddings-only")) embeddingsOnly = true;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
     else if (!strncmp(argv[i], "--recycles=", 11)) recycles = atoi(argv[i] + 11);
     else if (!strcmp(argv[i], "--profile")) profile = true;
@@ -920,6 +930,10 @@ static int foldMain(int argc, char** argv) {
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
   }
   if (weights.empty() == bundleDir.empty()) { fprintf(stderr, "--bundle=<dir> [--delta=<dir>], or --weights=<dir>\n"); return 1; }
+  if (embeddingsOnly && (TOLERANCE > 0 || !serveDir.empty() || !FRAMES_DIR.empty() || !oracle.empty() || out == "/dev/null")) {
+    fprintf(stderr, "--embeddings-only requires a single local job, fixed passes and an output prefix\n");
+    return 1;
+  }
   if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
   auto t0 = std::chrono::steady_clock::now();
   if (!weights.empty()) M.load(weights);

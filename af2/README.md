@@ -184,3 +184,12 @@ deliberate change. The baseline is the machine's own: a fold does not reproduce 
 ---
 
 Development notes: [dev/af2.md](../dev/af2.md).
+
+## Embedding export
+
+Use `./cf-af2 --sequence="$SEQ" --embeddings-only --out=example` for the
+last Evoformer single (L, 384) and pair (L, L, 128), saved as FP32
+`example_single_embeddings.npy` and `example_pair_embeddings.npy`.
+Specify a prefix without an extension. Earlier passes still predict positions
+for recycling. The final pass returns before the structure module and heads.
+Use fixed recycles without tolerance, frames, server or oracle options.

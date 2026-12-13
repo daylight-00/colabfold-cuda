@@ -223,3 +223,11 @@ baseline after a deliberate change.
 ---
 
 Development notes: [dev/ef2.md](../dev/ef2.md).
+
+## Embedding export
+
+Use `./cf-ef2 --sequence="$SEQ" --embeddings-only --out=example` to stop
+after the trunk. This writes FP32 `example_pair_embeddings.npy` (T, T, C)
+and `example_single_inputs.npy` (T, Si). The single tensor is the inputs
+embedder output. Only the pair is updated by the trunk. Use a single job on
+one GPU, without frames, server or oracle options. Use an extensionless prefix.
