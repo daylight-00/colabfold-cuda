@@ -1,15 +1,17 @@
 // The towers used by ESMFold2 and Chai-1, without loading a folding model.
 #include "../esmc.cuh"
 #include "../esm2.cuh"
+#include "../esm3_input.cuh"
 #include "../../cpp/featurise/fetch.h"
 
 static int run(int argc, char** argv) {
   processSettings(argc, argv);
   bool exact = false, fast = false;
-  std::string model, sequence, bundle, home, out = "plm";
+  std::string model, input, sequence, bundle, home, out = "plm";
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (!a.find("--model=")) model = a.substr(8);
+    else if (!a.find("--input=")) input = a.substr(8);
     else if (!a.find("--sequence=")) sequence = a.substr(11);
     else if (!a.find("--bundle=")) bundle = a.substr(9);
     else if (!a.find("--weights-dir=")) home = a.substr(14);
@@ -18,6 +20,17 @@ static int run(int argc, char** argv) {
     else if (a == "--fast") fast = true;
     else throw std::runtime_error("unknown option: " + a);
   }
+  if (model == "esm3-small") {
+    if ((!bundle.empty() && !home.empty()) || sequence.empty() == input.empty() || (fast && exact) || out.empty())
+      throw std::runtime_error("--model=esm3-small [--bundle=DIR | --weights-dir=DIR] (--sequence=SEQ | --input=FILE.json) [--out=PREFIX] [--fast | --exact]");
+    if (bundle.empty()) {
+      bundle = (home.empty() ? lf::fetch::home() : home) + "/af3am-esm3";
+      if (!lf::fetch::exists(bundle + "/esm3.bin.zst"))
+        throw std::runtime_error("install esm3.bin.zst in " + bundle + " or pass --bundle=DIR (see plm/README.md)");
+    }
+    return esm3forward::embeddings(sequence, input, bundle, out, !exact);
+  }
+  if (!input.empty()) throw std::runtime_error("--input requires esm3-small");
   const bool esm2Model = model == "esm2-3b";
   const bool small = model == "esmc-300m", medium = model == "esmc-600m";
   if ((!esm2Model && !small && !medium && model != "esmc-6b") || sequence.empty() || out.empty() ||

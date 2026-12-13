@@ -42,6 +42,23 @@ The file `<prefix>_plm_embeddings.npy` contains final states in protein chain or
 For multiple chains, `<prefix>_plm_offsets.npy` stores cumulative residue counts from zero through the total as FP32.
 With `cf-ef2` also built, run `python plm/gate.py esmc-600m` to compare standalone and folding outputs for that model.
 
+## ESM3 Small Open
+
+Save [esm3.bin.zst](https://huggingface.co/daylight-00/af3-any-model#installation) in `~/.cache/localfold/af3am-esm3/` or `<weights-dir>/af3am-esm3/`.
+Before replacing weights, move the entire old directory aside to avoid reusing its decompression cache.
+Use `--bundle=DIR` for a separate directory containing the optional `esm3.int8.bin.zst`, or [export either file](../dev/tools/export_esm3.py) from the original checkpoints.
+The default `--fast` uses BF16 backbone projections with FP32 accumulation when supported and memory permits, otherwise FP32.
+Structure tokenization stays in FP32. Use `--exact` with the standard weights for FP32 reference results.
+
+```sh
+./cf-plm --model=esm3-small --sequence="$SEQ" --out=seq
+./cf-plm --model=esm3-small --input=protein.json --out=structure
+```
+
+For structure input, supply one uppercase `sequence` and matching `coordinates` in Å, with N, CA and C or all 37 atoms in atom37 order per residue.
+Use `null` for missing atoms or residues.
+Both commands write `<prefix>_embeddings.npy` with 1536 FP32 values per residue before final normalization, excluding special tokens.
+
 ---
 
 Development notes: [dev/plm.md](../dev/plm.md).
