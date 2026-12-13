@@ -13,8 +13,9 @@
 static int run(int argc, char** argv) {
   if (argc>1 && !strncmp(argv[1],"--",2)) return esm3forward::embeddings(argc,argv);
   bool attentions = argc == 7 && !strcmp(argv[1], "esm3-forward") && !strcmp(argv[6], "--attentions");
-  if (argc != 6 && !attentions) {
-    fprintf(stderr, "usage: cf-plm MODEL BUNDLE fp32|tf32|bf16 SEQUENCES.txt OUTPUT_DIR\n");
+  bool batching = argc == 7 && !strncmp(argv[1], "esmc-", 5) && !strncmp(argv[6], "--batch-size=", 13);
+  if (argc != 6 && !attentions && !batching) {
+    fprintf(stderr, "usage: cf-plm MODEL BUNDLE fp32|tf32|bf16 SEQUENCES.txt OUTPUT_DIR [--batch-size=N]\n");
     return 2;
   }
   const std::string model = argv[1], precision = argv[3];
@@ -25,6 +26,7 @@ static int run(int argc, char** argv) {
   const bool esm3 = model == "esm3-small";
   const bool isEsm2 = model.rfind("esm2-", 0) == 0;
   Esmc e{};
+  size_t limit = batching ? esm3forward::esmcBatchSize(argv[6]+13) : 1;
   const bool esmc = model.rfind("esmc-", 0) == 0;
   if (esmc) e = esm3forward::esmcSpec(model);
   else if (esm3) e = {0, 1536, 24, 4096, 48, 0};
@@ -76,10 +78,11 @@ static int run(int argc, char** argv) {
       throw std::runtime_error("expected a 64 x 1536 FP32 token_table.f32");
     table = upload(host.data(), host.size());
   }
+  esm3forward::EsmcBatcher queue{e, mode, limit, {}};
   for (size_t i = 0; i < records.size(); ++i) {
     const std::string& s = records[i];
     if (esmc) {
-      esm3forward::embedOne(s, {}, std::string(argv[5]) + "/" + std::to_string(i) + ".npy", mode, &e);
+      esm3forward::embedOne(s, {}, std::string(argv[5]) + "/" + std::to_string(i) + ".npy", mode, &queue);
       continue;
     }
     std::vector<int> host{0};
@@ -103,6 +106,7 @@ static int run(int argc, char** argv) {
                  download(state + e.model, s.size()*e.model), {s.size(), (size_t)e.model});
     }, nullptr, nullptr, nullptr, table, esm3);
   }
+  queue.finish();
   releaseScratch();
   if (table) CK(cudaFree(table));
   CB(cublasDestroy(H));

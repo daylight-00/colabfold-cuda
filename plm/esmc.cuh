@@ -40,23 +40,23 @@ __device__ __constant__ double ESMC_INV_FREQ[32] = {
   0x1.4b96be9c2da2cp-12, 0x1.f150280a2ace0p-13, 0x1.74eea61c12623p-13, 0x1.17a8e301c4436p-13
 };
 // rotary, split halves: channel d with d + 32 of each 64-wide head, position = row
-__global__ void ropeK(float* x, int rows, int heads, int ld) {
+__global__ void ropeK(float* x, int rows, int heads, int ld, int span = 0) {
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * heads * 32) return;
   int d = t & 31, h = (t >> 5) % heads, row = t / (32 * heads);
   float s, c;
-  fastSincosD((double)row * ESMC_INV_FREQ[d], &s, &c);
+  fastSincosD((double)(span ? row % span : row) * ESMC_INV_FREQ[d], &s, &c);
   float* p = x + (size_t)row * ld + h * 64 + d;
   float a = p[0], b = p[32];
   p[0] = a * c - b * s;
   p[32] = a * s + b * c;
 }
-__global__ void esmcRopeTableK(float2* __restrict__ cosSin, int rows) {
+__global__ void esmcRopeTableK(float2* __restrict__ cosSin, int rows, int span = 0) {
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * 32) return;
   int d = t & 31, row = t >> 5;
   float s, c;
-  fastSincosD((double)row * ESMC_INV_FREQ[d], &s, &c);
+  fastSincosD((double)(span ? row % span : row) * ESMC_INV_FREQ[d], &s, &c);
   cosSin[t] = make_float2(c, s);
 }
 // Fused LayerNorm(q; q_norm) + LayerNorm(k; k_norm) + RoPE(q, k) over C = heads * 64 (MAX_K = 2 * heads).
@@ -191,7 +191,7 @@ inline void softmaxSeq(float* S, const int* seq, int rows, int totalRows, float 
   else softmaxSeqK<<<(unsigned)((totalRows + 7) / 8), 256, 0, STREAM>>>(S, seq, rows, totalRows, scale);
 }
 
-struct Esmc { int rows, model, heads, ffn, layers, pair; float residualScale = 1.f; };
+struct Esmc { int rows, model, heads, ffn, layers, pair; float residualScale = 1.f; int batch = 1; };
 
 // --fast: the tower's four matrices a block run on their f16 mirror, and their f32 copy is dropped from
 // the device (compactTowerWeights): 2.2 GB of the 2.9 GB of weights, never read again in f32
@@ -483,6 +483,34 @@ __global__ void esmcPackQkvgK(const float* __restrict__ q, const float* __restri
   row[2 * C + c] = __float2half(qkv[pos * 3 * (size_t)C + 2 * C + c]);
   row[3 * C + c] = __float2half(65504.f);
 }
+// Each cuBLAS matrix is one (sequence, head). Flattening the token axis
+// for the projections must not create attention scores between sequences.
+__global__ void esmcBatchPointersK(float** ptr, int n, int heads, int length, int width,
+                                   float* q, float* k, float* qkv, float* scores, float* ctx) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  size_t base = size_t(i / heads) * length * width;
+  int head = (i % heads) * 64;
+  ptr[i] = q + base + head;
+  ptr[n + i] = k + base + head;
+  ptr[2*n + i] = qkv + 3*base + 2*width + head;
+  ptr[3*n + i] = scores + size_t(i) * length * length;
+  ptr[4*n + i] = ctx + base + head;
+}
+
+inline void esmcBatchAttention(const Esmc& e, const int* chain, float* q, float* k, float* qkv, float* ctx) {
+  const int n = e.batch * e.heads, length = e.rows / e.batch, width = e.model;
+  float* scores = scratch<float>("esmc.scores", size_t(n) * length * length);
+  float** ptr = scratch<float*>("plm.attention.ptr", 5*n);
+  esmcBatchPointersK<<<blocks(n), 256, 0, STREAM>>>(ptr, n, e.heads, length, width, q, k, qkv, scores, ctx);
+  const float one = 1.f, zero = 0.f;
+  CB(cublasSgemmBatched(H, CUBLAS_OP_T, CUBLAS_OP_N, length, length, 64,
+                        &one, ptr+n, width, ptr, width, &zero, ptr+3*n, length, n));
+  softmaxSeq(scores, chain, length, n * length, 0.125f);
+  CB(cublasSgemmBatched(H, CUBLAS_OP_N, CUBLAS_OP_N, 64, length, length,
+                        &one, ptr+2*n, 3*width, ptr+3*n, length, &zero, ptr+4*n, width, n));
+}
+
 inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const float2* cosSin = nullptr,
                       bool preAttnNorm = false, const std::function<void(float*)>& afterAttention = {},
                       const std::function<void(const float*,size_t)>& onScores = {},
@@ -503,7 +531,7 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
   float* q = scratch<float>("esmc.q", R * C); float* k = scratch<float>("esmc.k", R * C);
   const float* qScale = Cw(B + "q_norm/scale");
   const float* kScale = Cw(B + "k_norm/scale");
-  const bool flashHere = useHalf && ESMC_ONE_CHAIN && C == e.heads * 64;
+  const bool flashHere = e.batch == 1 && useHalf && ESMC_ONE_CHAIN && C == e.heads * 64;
   bool packedQkvg = false;
   if (flashHere && cosSin && (C == 960 || C == 1152 || C == 2560)) {
     half* qkvg = scratch<half>("esmc.qkvg", R * 4 * C);
@@ -519,8 +547,8 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
   } else {
     layerNorm(qkv, q, R, C, qScale, nullptr, 1e-5f, 3 * C, C);
     layerNorm(qkv + C, k, R, C, kScale, nullptr, 1e-5f, 3 * C, C);
-    ropeK<<<blocks((size_t)R * e.heads * 32), 256, 0, STREAM>>>(q, (int)R, e.heads, C);
-    ropeK<<<blocks((size_t)R * e.heads * 32), 256, 0, STREAM>>>(k, (int)R, e.heads, C);
+    ropeK<<<blocks((size_t)R * e.heads * 32), 256, 0, STREAM>>>(q, (int)R, e.heads, C, e.batch > 1 ? e.rows/e.batch : 0);
+    ropeK<<<blocks((size_t)R * e.heads * 32), 256, 0, STREAM>>>(k, (int)R, e.heads, C, e.batch > 1 ? e.rows/e.batch : 0);
   }
   if (flashHere) {
     half* qkvg = scratch<half>("esmc.qkvg", R * 4 * C);
@@ -540,7 +568,9 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
   } else {
   float* ctx = scratch<float>("esmc.ctx", R * C);
   // v stays in the packed buffer (row stride 3C); q and k were normalised out to stride C
-  {
+  if (e.batch > 1) {
+    esmcBatchAttention(e, seq, q, k, qkv, ctx);
+  } else {
     // the heads a group at a time where every head's scores would not fit with room to spare - each head its own, so the
     // same arithmetic (ESM-C 6B's 40 heads at 16,683 rows were 44.5 GB of scores at once)
     int hg = e.heads;
@@ -586,7 +616,7 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
                       TowerPrecision precision = TowerPrecision::FP32) {
   size_t R = e.rows; int C = e.model;
   ESMC_ONE_CHAIN = false;
-  {
+  if (e.batch == 1) {
     cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
     if (capturing == cudaStreamCaptureStatusNone && R > 0) {
       std::vector<int> h(R);
@@ -600,7 +630,7 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
   bool useHalf = FAST || towerResident("blocks/0/qkv/weights");
   towerFp8Decide(e.layers, C, e.ffn);
   float2* cosSin = reinterpret_cast<float2*>(scratch<float>("esmc.rope", R * 64));
-  esmcRopeTableK<<<blocks(R * 32), 256, 0, STREAM>>>(cosSin, (int)R);
+  esmcRopeTableK<<<blocks(R * 32), 256, 0, STREAM>>>(cosSin, (int)R, e.batch > 1 ? e.rows/e.batch : 0);
   float* last = scratch<float>("esmc.last", R * C);
   for (int l = 0; l < e.layers; ++l) {
     if (shimXn) {

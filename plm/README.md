@@ -121,6 +121,19 @@ On supported GPUs, `--fast` decodes projection weights directly to BF16 and uses
 The output stays FP32.
 ESMFold2 and Chai-1 retain their existing integrated weight paths.
 
+For standalone ESM-C, use `--batch-size=N` to process up to N equal-length sequences per forward pass.
+
+```sh
+./cf-plm esmc-300m ./tower fp32 sequences.txt ./outputs --batch-size=256
+./cf-plm --model=esmc-300m --bundle=./tower --inputs=sequences.jsonl --out=./json-outputs --batch-size=256
+```
+
+Each sequence has independent attention and rotary positions.
+The output filenames follow input order even when length buckets finish out of order.
+Batches are limited to 8,192 tokens including BOS/EOS and 256 MiB of attention scores.
+Longer inputs run individually.
+The default is 1. Larger batches can change floating-point rounding, so record the batch size and input order when reproducing results.
+
 Run `python plm/test_embeddings.py esmc-300m ./tower` to compare isolated and multi-record inference across precision modes.
 
 ### ESM2 checkpoints

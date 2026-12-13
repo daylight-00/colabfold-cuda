@@ -183,7 +183,74 @@ inline void validateWeights(const Esmc* esmc = nullptr) {
   }
 }
 
-inline void embedOne(std::string seq, const std::string& text, const std::string& out, TowerPrecision precision, const Esmc* esmc = nullptr) {
+inline size_t esmcBatchSize(const std::string& value) {
+  if (value.empty() || value.size() > 9 || value.find_first_not_of("0123456789") != std::string::npos ||
+      std::stoul(value) == 0)
+    throw std::runtime_error("expected a positive --batch-size");
+  return std::stoul(value);
+}
+
+// Batch only equal-length sequences. Stream full buckets immediately and
+// keep the original filenames when the tail of each bucket is flushed.
+struct EsmcBatcher {
+  struct Record { std::string seq, out; };
+  Esmc spec;
+  TowerPrecision precision;
+  size_t limit;
+  std::map<size_t, std::vector<Record>> buckets;
+
+  void run(const std::vector<Record>& batch, size_t length) const {
+    Esmc e = spec;
+    const std::string alphabet = "LAGVSERTIDPKQNFYMHWCXBUZO";
+    std::vector<int> host;
+    host.reserve(batch.size() * length);
+    for (const auto& record : batch) {
+      host.push_back(0);
+      for (char c : record.seq) host.push_back(4 + (int)alphabet.find(c));
+      host.push_back(2);
+    }
+    e.batch = (int)batch.size();
+    e.rows = (int)host.size();
+    int* ids = scratch<int>("plm.ids", e.rows);
+    int* chain = scratch<int>("plm.chain", e.rows);
+    CK(cudaMemcpyAsync(ids, host.data(), e.rows*sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemsetAsync(chain, 0, e.rows*sizeof(int), STREAM));
+    esmcTower(e, ids, chain, [&](int layer, const float* state) {
+      if (layer != e.layers) return;
+      const size_t width = e.model, residues = length - 2;
+      if (batch.size() == 1) {
+        writeNpy(batch.front().out, download(state + width, residues*width), {residues, width});
+        return;
+      }
+      auto data = download(state, size_t(e.rows)*width);
+      for (size_t j=0; j<batch.size(); ++j) {
+        auto first = data.begin() + (j*length+1)*width;
+        writeNpy(batch[j].out, std::vector<float>(first, first+residues*width), {residues, width});
+      }
+    }, nullptr, nullptr, nullptr, nullptr, false, precision);
+  }
+
+  void add(std::string seq, const std::string& out) {
+    const size_t length = seq.size()+2;
+    // Cap flattened rows and score workspace (256 MiB). Singletons use head tiling.
+    size_t cap = std::min({limit, 8192/length, (size_t(1)<<26)/spec.heads/length/length});
+    auto& bucket = buckets[length];
+    bucket.push_back({std::move(seq), out});
+    if (bucket.size() >= cap) {
+      run(bucket, length);
+      bucket.clear();
+    }
+  }
+
+  void finish() {
+    for (auto& [length, bucket] : buckets)
+      if (!bucket.empty()) run(bucket, length);
+    buckets.clear();
+  }
+};
+
+inline void embedOne(std::string seq, const std::string& text, const std::string& out,
+                     TowerPrecision precision, EsmcBatcher* esmc = nullptr) {
   lf::Json input;
   if (seq.empty()) {
     input=lf::JsonReader(text,true).parse();
@@ -198,19 +265,7 @@ inline void embedOne(std::string seq, const std::string& text, const std::string
     throw std::runtime_error("expected one non-empty protein sequence (up to 65534 residues)");
   if (esmc) {
     if (input.get("coordinates")) throw std::runtime_error("ESM-C accepts sequence only");
-    Esmc e = *esmc;
-    std::vector<int> host{0};
-    for (char c : seq) host.push_back(4 + (int)alphabet.find(c));
-    host.push_back(2);
-    e.rows = (int)host.size();
-    int* ids = scratch<int>("plm.ids", e.rows);
-    int* chain = scratch<int>("plm.chain", e.rows);
-    CK(cudaMemcpyAsync(ids, host.data(), e.rows*sizeof(int), cudaMemcpyHostToDevice, STREAM));
-    CK(cudaMemsetAsync(chain, 0, e.rows*sizeof(int), STREAM));
-    esmcTower(e, ids, chain, [&](int layer, const float* state) {
-      if (layer == e.layers)
-        writeNpy(out, download(state + e.model, seq.size()*e.model), {seq.size(), (size_t)e.model});
-    }, nullptr, nullptr, nullptr, nullptr, false, precision);
+    esmc->add(std::move(seq), out);
     return;
   }
   auto xyz=input.get("coordinates");
@@ -246,7 +301,7 @@ inline int embeddings(int argc, char** argv) {
     auto pos=arg.find('=');
     auto key=arg.substr(0,pos);
     if ((key!="--model" && key!="--bundle" && key!="--weights-dir" && key!="--sequence" &&
-         key!="--input" && key!="--inputs" && key!="--out") || pos==std::string::npos ||
+         key!="--input" && key!="--inputs" && key!="--batch-size" && key!="--out") || pos==std::string::npos ||
         pos+1==arg.size() || !args.emplace(key,arg.substr(pos+1)).second)
       throw std::runtime_error("invalid or repeated option: "+key);
   }
@@ -260,7 +315,12 @@ inline int embeddings(int argc, char** argv) {
   }
   if ((!esmc && args["--model"]!="esm3-small") || (args.count("--bundle") && args.count("--weights-dir")) ||
       args.count("--sequence")+args.count("--input")+batch!=1 || (batch && !args.count("--out")))
-    throw std::runtime_error("--model=esm3-small|esmc-300m|esmc-600m|esmc-6b [--bundle=DIR | --weights-dir=DIR] (--sequence=SEQ | --input=FILE.json | --inputs=FILE.jsonl --out=DIR) [--exact | --tf32 | --fast]");
+    throw std::runtime_error("--model=esm3-small|esmc-300m|esmc-600m|esmc-6b [--bundle=DIR | --weights-dir=DIR] (--sequence=SEQ | --input=FILE.json | --inputs=FILE.jsonl --out=DIR) [--exact | --tf32 | --fast] [--batch-size=N]");
+  size_t limit = 1;
+  if (args.count("--batch-size")) {
+    if (!esmc || !batch) throw std::runtime_error("--batch-size requires ESM-C and --inputs");
+    limit = esmcBatchSize(args.at("--batch-size"));
+  }
   std::string bundle=args["--bundle"];
   if (bundle.empty()) {
     bundle=(args.count("--weights-dir") ? args.at("--weights-dir") : lf::fetch::home())+"/af3am-esm3";
@@ -279,13 +339,14 @@ inline int embeddings(int argc, char** argv) {
   CB(cublasCreate(&H)); CB(cublasSetStream(H,STREAM));
   if (esmc && precision == TowerPrecision::TF32) CB(cublasSetMathMode(H, CUBLAS_TF32_TENSOR_OP_MATH));
   precision = uploadTower(precision, !esmc);
+  EsmcBatcher queue{spec, precision, limit, {}};
   if (batch) {
     if (!std::filesystem::create_directories(out)) throw std::runtime_error("choose a new output directory");
     std::string line;
     size_t i=0;
     while (std::getline(file,line)) {
       try {
-        embedOne({},line,out+"/"+std::to_string(i)+".npy",precision,esmc);
+        embedOne({},line,out+"/"+std::to_string(i)+".npy",precision,esmc ? &queue : nullptr);
       } catch (const std::exception& e) {
         throw std::runtime_error("input line "+std::to_string(i+1)+": "+e.what());
       }
@@ -295,8 +356,9 @@ inline int embeddings(int argc, char** argv) {
   } else {
     std::string text;
     if (file.is_open()) text.assign(std::istreambuf_iterator<char>(file),{});
-    embedOne(args["--sequence"],text,out+"_embeddings.npy",precision,esmc);
+    embedOne(args["--sequence"],text,out+"_embeddings.npy",precision,esmc ? &queue : nullptr);
   }
+  queue.finish();
   CB(cublasDestroy(H));
   return 0;
 }
