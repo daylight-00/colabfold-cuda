@@ -362,3 +362,10 @@ Other fast kernels retain their own precision. The optional Chai-1 ablation
 `--no-esm2` omits the ESM2 contribution even if supplied in the input.
 Both switches require `--embeddings-only`. Tested with local AF3, Boltz-2
 and Chai-1 (without ESM2) bundles on single protein chains.
+
+For another local family, run e.g.
+`python af3/test_embeddings.py "$BUNDLE" --family=protenix2 --exact`.
+This checks the 6MRR sequence without an alignment and compares both exported
+arrays byte for byte against a regular fold with --save-embeddings. The test
+covers export consistency on the same backend, not agreement with another
+implementation. The OpenDDE arrays precede structural token expansion.
