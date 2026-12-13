@@ -337,3 +337,28 @@ To score your own folds: `python3 af3/score.py <pred.pdb> <ref.pdb> [A,D]` gives
 superposition over all the chains), and `python3 af3/bonds.py <fold.pdb>` the bond lengths by class.
 
 Development notes: [dev/af3.md](../dev/af3.md).
+
+## Trunk embeddings
+
+Build with `bash build.sh af3` from a recursive checkout. For a local AF3 bundle:
+
+```sh
+mkdir features
+cpp/featurise/af3-featurise features --no-weights --family=af3 --job=fixtures/bioemu2/6mrr.json
+./cf-af3 features --bundle="$BUNDLE" --family=af3 --embeddings-only \
+  --fast --no-fp8 --pair-precision=fp32 --seed=1 --recycles=1 --out=example
+python af3/test_embeddings.py "$BUNDLE"
+```
+
+The final trunk state is written as FP32 NumPy arrays in token order,
+`example_single_embeddings.npy` (N, Cs) and `example_pair_embeddings.npy` (N, N, Cp).
+The process skips diffusion and confidence scoring. For a batch, comma-separate
+input directories and use the same number of distinct output prefixes.
+Use one GPU, one seed and one sample. Server, frames and distogram outputs
+are incompatible. Use the existing `--save-embeddings` to also generate structures.
+
+The optional `--pair-precision=fp32` disables the reduced-precision pair state.
+Other fast kernels retain their own precision. The optional Chai-1 ablation
+`--no-esm2` omits the ESM2 contribution even if supplied in the input.
+Both switches require `--embeddings-only`. Tested with local AF3, Boltz-2
+and Chai-1 (without ESM2) bundles on single protein chains.

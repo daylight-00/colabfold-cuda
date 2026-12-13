@@ -1680,7 +1680,7 @@ inline float* esmEmbeddings(int tokens, int& E) {
   gatherEsmRowsK<<<blocks((size_t)tokens * E), 256, 0, STREAM>>>(rows, Idev("esm.tokenRow"), out, tokens, E);
   return out;
 }
-inline float* buildTargetFeat() {
+inline float* buildTargetFeat(bool noEsm2 = false) {
   int tokens = (int)M.meta("batch.tokens");
   if (M.flag("trunk.dialect.chaiTokenEmbedding")) {
     // s_cat = [pooled atoms (384) | token features (384)]; the trunk's target_feat = s_cat W_trunk and the
@@ -1693,17 +1693,19 @@ inline float* buildTargetFeat() {
       Fdev("batch.deletionMean"), W(P + "tokenFeatureWeights"), W(P + "tokenFeatureBias"), W(P + "msaProfileWeights"),
       hasW(P + "dx") ? W(P + "dx") : nullptr, flagDev("batch.isDna"), feat,
       tokens, C);
-    const float* esm = nullptr; int E = 0;
-    if (M.has("batch.esmEmbeddings")) {                       // (a dump's, computed by the reference)
-      esm = Fdev("batch.esmEmbeddings"); E = (int)(M.len("batch.esmEmbeddings") / tokens);
-    } else {
-      // ESM2 3B here (plm/esm2.cuh): each protein chain alone, its rows gathered onto the tokens, zeros elsewhere
-      if (!M.has("esm.ids")) { fprintf(stderr, "chai-1 reads ESM2 embeddings: the input has neither them nor esm.ids\n"); lfExit(1); }
-      if (!M.has("e/esm2/embed/weights")) { fprintf(stderr, "chai-1 reads ESM2: give af3 --esm-bundle=<a directory holding af3-any-model's lm/esm2.bin.zst>\n"); lfExit(1); }
-      esm = esmEmbeddings(tokens, E);
+    if (!noEsm2) {
+      const float* esm = nullptr; int E = 0;
+      if (M.has("batch.esmEmbeddings")) {                       // (a dump's, computed by the reference)
+        esm = Fdev("batch.esmEmbeddings"); E = (int)(M.len("batch.esmEmbeddings") / tokens);
+      } else {
+        // ESM2 3B here (plm/esm2.cuh): each protein chain alone, its rows gathered onto the tokens, zeros elsewhere
+        if (!M.has("esm.ids")) { fprintf(stderr, "chai-1 reads ESM2 embeddings: the input has neither them nor esm.ids\n"); lfExit(1); }
+        if (!M.has("e/esm2/embed/weights")) { fprintf(stderr, "chai-1 reads ESM2: give af3 --esm-bundle=<a directory holding af3-any-model's lm/esm2.bin.zst>\n"); lfExit(1); }
+        esm = esmEmbeddings(tokens, E);
+      }
+      linear<float, float>(esm, feat, tokens, E, C, P + "esmWeights", false, 1.f);
+      releaseScratch({ "esm2.", "esm." });
     }
-    linear<float, float>(esm, feat, tokens, E, C, P + "esmWeights", false, 1.f);
-    releaseScratch({ "esm2.", "esm." });
     float* cat = scratch<float>("tf.cat", (size_t)tokens * (Cp + C));
     concatColsK<<<blocks((size_t)tokens * (Cp + C)), 256, 0, STREAM>>>(e.tokenAct, feat, cat, tokens, Cp, C);
     int out = (int)(lenW(P + "singleProjInTrunk") / (Cp + C));

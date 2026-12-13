@@ -563,8 +563,8 @@ inline void writeNpy(const std::string& path, const std::vector<float>& data, co
   fwrite(magic, 1, 8, f);
   uint16_t len = (uint16_t)header.size(); fwrite(&len, 2, 1, f);
   fwrite(header.data(), 1, header.size(), f);
-  fwrite(data.data(), 4, data.size(), f);
-  fclose(f);
+  const bool ok = fwrite(data.data(), 4, data.size(), f) == data.size() && !ferror(f);
+  if (fclose(f) != 0 || !ok) { fprintf(stderr, "cannot finish writing %s\n", path.c_str()); lfExit(1); }
 }
 // ---------------------------------------------------------------- af3-any-model's published blobs
 // sokrypton/af3-any-model on Hugging Face publishes each model as ONE zstd-compressed stream of haiku records
