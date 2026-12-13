@@ -1,0 +1,104 @@
+"""Pack local ESM checkpoint tensors into unquantized tower records."""
+import argparse
+import struct
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+try:
+    from compression import zstd
+    def compressed(path):
+        return zstd.open(path, "wb", level=1)
+except ImportError:
+    import zstandard as zstd
+    def compressed(path):
+        return zstd.open(str(path), "wb", cctx=zstd.ZstdCompressor(level=1))
+
+
+BLOCK = {
+    "attn.layernorm_qkv.0.weight": "attn_norm/scale",
+    "attn.layernorm_qkv.0.bias": "attn_norm/offset",
+    "attn.layernorm_qkv.1.weight": "qkv/weights",
+    "attn.q_ln.weight": "q_norm/scale",
+    "attn.k_ln.weight": "k_norm/scale",
+    "attn.out_proj.weight": "attn_out/weights",
+    "ffn.0.weight": "ffn_norm/scale",
+    "ffn.0.bias": "ffn_norm/offset",
+    "ffn.1.weight": "fc1/weights",
+    "ffn.3.weight": "fc2/weights",
+}
+
+
+def record(stream, key, value):
+    scope, name = key.encode().rsplit(b"/", 1)
+    dtype = value.dtype.name.encode()
+    stream.write(struct.pack("<5i", len(scope), len(name), len(dtype), value.ndim, value.nbytes))
+    stream.write(scope + name + dtype + struct.pack(f"<{value.ndim}i", *value.shape))
+    stream.write(memoryview(np.ascontiguousarray(value)).cast("B"))
+
+
+def default_tracks(state):
+    from esm.models.esm3 import ESM3
+    from esm.pretrained import init_empty_weights
+
+    with init_empty_weights():
+        tokens = SimpleNamespace(sequence=SimpleNamespace(mask_token_id=32))
+        model = ESM3(1536, 24, 256, 48, None, None, None, tokens)
+    model.load_state_dict(state, strict=True, assign=True)
+    model.float().cuda().eval()
+
+    # Use the reference model's own default tracks, stopping at the tower input.
+    class Encoded(Exception):
+        pass
+
+    def capture(module, inputs, output):
+        raise Encoded(output.detach().float().cpu().numpy())
+
+    model.encoder.register_forward_hook(capture)
+    with torch.inference_mode():
+        try:
+            model(sequence_tokens=torch.arange(64, device="cuda")[None])
+        except Encoded as result:
+            return result.args[0].reshape(64, 1536)
+    raise RuntimeError("ESM3 encoder hook was not called")
+
+
+def convert(checkpoint, destination):
+    state = torch.load(checkpoint, weights_only=True, map_location="cpu", mmap=True)
+    esm3 = "encoder.sequence_embed.weight" in state
+    embed = state["encoder.sequence_embed.weight" if esm3 else "embed.weight"]
+    layers = sum(k.endswith(".attn.q_ln.weight") for k in state)
+    models = {(False, 960, 30): "300m", (False, 1152, 36): "600m", (True, 1536, 48): "esm3"}
+    model = models.get((esm3, embed.shape[1], layers))
+    if not model:
+        raise ValueError("unsupported checkpoint architecture")
+    params = {"embed/weights": embed, "final_norm/scale": state["transformer.norm.weight"]}
+    for i in range(layers):
+        for src, dst in BLOCK.items():
+            x = state[f"transformer.blocks.{i}.{src}"]
+            params[f"blocks/{i}/{dst}"] = x.T if x.ndim == 2 else x
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        raise FileExistsError(destination)
+    with TemporaryDirectory(dir=destination.parent) as tmp:
+        bundle = Path(tmp) / "bundle"
+        bundle.mkdir()
+        if esm3:
+            default_tracks(state).astype("<f4").tofile(bundle / "token_table.f32")
+        with compressed(bundle / f"{model}.bin.zst") as stream:
+            record(stream, "__meta__/__identifier__", np.frombuffer(model.encode().ljust(64, b"\0"), "u1"))
+            record(stream, "__meta__/__convention__", np.array([4], "<i4"))
+            for key, tensor in sorted(params.items()):
+                record(stream, key, tensor.float().numpy().astype("<f4", copy=False))
+        bundle.rename(destination)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("destination", type=Path)
+    args = parser.parse_args()
+    convert(args.checkpoint, args.destination)

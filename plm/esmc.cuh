@@ -562,7 +562,8 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
 // the tower over ids [rows] (seq: each row's chain, attention stays within one): every hidden state handed to
 // onState(k, x) - k 0 the embedding, k 1..layers-1 the blocks', k layers the last block's after final_norm
 inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::function<void(int, const float*)>& onState,
-                      float* shimXn = nullptr, const float* shimScale = nullptr, const float* shimOffset = nullptr) {
+                      float* shimXn = nullptr, const float* shimScale = nullptr, const float* shimOffset = nullptr,
+                      const float* tokenTable = nullptr, bool preNorm = false) {
   size_t R = e.rows; int C = e.model;
   ESMC_ONE_CHAIN = false;
   {
@@ -575,7 +576,7 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
     }
   }
   float* x = scratch<float>("esmc.x", R * C);
-  embedK<<<blocks((C & 3) == 0 ? R * (size_t)(C >> 2) : R * C), 256, 0, STREAM>>>(ids, W(towerKey("embed/weights")), x, (int)R, C);
+  embedK<<<blocks((C & 3) == 0 ? R * (size_t)(C >> 2) : R * C), 256, 0, STREAM>>>(ids, tokenTable ? tokenTable : W(towerKey("embed/weights")), x, (int)R, C);
   bool useHalf = FAST || towerResident("blocks/0/qkv/weights");
   towerFp8Decide(e.layers, C, e.ffn);
   float2* cosSin = reinterpret_cast<float2*>(scratch<float>("esmc.rope", R * 64));
@@ -597,6 +598,7 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
     onState(l, x);
     esmcBlock(e, x, seq, l, cosSin, shimXn != nullptr);
   }
+  if (preNorm) { onState(e.layers, x); return; }
   layerNorm(x, last, R, C, W(towerKey("final_norm/scale")), nullptr);
   onState(e.layers, last);
 }

@@ -2,8 +2,8 @@
 
 The protein language-model towers that the folding networks read, kept apart from those networks so that any model
 can use one. A tower turns a protein chain's residues into per-residue states; what a model does with them is the
-model's own and lives with it. This folder is a library: it has no binary of its own, and its towers run inside
-`cf-ef2` and `cf-af3`.
+model's own and lives with it. The shared towers run inside
+`cf-ef2` and `cf-af3`. The optional `cf-plm` binary exports residue states.
 
 | tower | file | read by | weights |
 |---|---|---|---|
@@ -27,3 +27,33 @@ on af3's kernels. A language model is a part a model plugs in, not a family.
 ---
 
 Development notes: [dev/plm.md](../dev/plm.md).
+
+## Standalone residue states
+
+```sh
+bash build.sh plm
+python plm/convert.py "$CHECKPOINT" ./tower
+./cf-plm esmc-300m ./tower fp32 sequences.txt ./outputs
+```
+
+Use a local PyTorch state dict and a new bundle directory. Conversion needs
+PyTorch, NumPy and either Python 3.14's zstd or the zstandard package.
+For ESM3 Small Open it also needs the esm package and CUDA to capture
+sequence-only default tracks in `token_table.f32`. Keep that file with its
+matching bundle. Conversion writes FP32 weights and preserves the source
+checkpoint's numerical precision limits. Runtime uses CUDA without PyTorch.
+
+| model | channels | final state |
+|---|---:|---|
+| esmc-300m | 960 | after final normalization |
+| esmc-600m | 1152 | after final normalization |
+| esm3-small | 1536 | before final normalization, default tracks only |
+
+Supply one uppercase sequence per line, without FASTA headers or whitespace.
+The result for input line 1 is `outputs/0.npy`, then `1.npy` and so on.
+Use a fresh output directory. Each array has shape (residues, channels),
+excludes BOS/EOS and uses FP32 storage. Select `tf32` to allow TF32 cuBLAS
+operations. Compare against `fp32` before adopting it for a new workload.
+
+Run `python plm/test_embeddings.py esmc-300m ./tower` to check both precision
+modes and compare a sequence processed in isolation and after a shorter input.
