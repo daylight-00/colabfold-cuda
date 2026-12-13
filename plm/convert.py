@@ -66,7 +66,40 @@ def default_tracks(state):
     raise RuntimeError("ESM3 encoder hook was not called")
 
 
-def convert(checkpoint, destination):
+def esm2_params(checkpoint):
+    from safetensors.torch import load_file
+
+    state = load_file(checkpoint)
+    embed = state["esm.embeddings.word_embeddings.weight"]
+    layers = sum(k.endswith(".attention.self.query.weight") for k in state)
+    names = {(320, 6): "8m", (480, 12): "35m", (640, 30): "150m",
+             (1280, 33): "650m", (2560, 36): "3b", (5120, 48): "15b"}
+    width = embed.shape[1]
+    if (width, layers) not in names or embed.shape[0] != 33:
+        raise ValueError("expected a Hugging Face ESM2 checkpoint")
+    params = {"esm2/embed/weights": embed}
+    for suffix, leaf in [("weight", "scale"), ("bias", "offset")]:
+        params[f"esm2/final_norm/{leaf}"] = state["esm.encoder.emb_layer_norm_after." + suffix]
+    for i in range(layers):
+        prefix = f"esm.encoder.layer.{i}."
+        for src, dst in [("attention.LayerNorm", "attn_norm"), ("LayerNorm", "ffn_norm"),
+                         ("attention.output.dense", "attn_out"), ("intermediate.dense", "fc1"),
+                         ("output.dense", "fc2")]:
+            w = state[prefix + src + ".weight"]
+            b = state[prefix + src + ".bias"]
+            key = f"esm2/blocks/{dst}/{i}/"
+            if dst.endswith("_norm"):
+                params[key + "scale"], params[key + "offset"] = w, b
+            else:
+                params[key + "weights"], params[key + "bias"] = w.T, b
+        for suffix, leaf in [("weight", "weights"), ("bias", "bias")]:
+            parts = [state[prefix + f"attention.self.{name}.{suffix}"] for name in ("query", "key", "value")]
+            # Delay concatenation until serialization to bound peak memory.
+            params[f"esm2/blocks/qkv/{i}/{leaf}"] = parts
+    return "esm2-" + names[width, layers], params
+
+
+def tower_params(checkpoint):
     state = torch.load(checkpoint, weights_only=True, map_location="cpu", mmap=True)
     esm3 = "encoder.sequence_embed.weight" in state
     embed = state["encoder.sequence_embed.weight" if esm3 else "embed.weight"]
@@ -80,18 +113,30 @@ def convert(checkpoint, destination):
         for src, dst in BLOCK.items():
             x = state[f"transformer.blocks.{i}.{src}"]
             params[f"blocks/{i}/{dst}"] = x.T if x.ndim == 2 else x
+    return model, params, state
+
+
+def convert(checkpoint, destination):
+    if checkpoint.suffix == ".safetensors":
+        model, params = esm2_params(checkpoint)
+    else:
+        model, params, state = tower_params(checkpoint)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         raise FileExistsError(destination)
     with TemporaryDirectory(dir=destination.parent) as tmp:
         bundle = Path(tmp) / "bundle"
         bundle.mkdir()
-        if esm3:
+        if model == "esm3":
             default_tracks(state).astype("<f4").tofile(bundle / "token_table.f32")
         with compressed(bundle / f"{model}.bin.zst") as stream:
             record(stream, "__meta__/__identifier__", np.frombuffer(model.encode().ljust(64, b"\0"), "u1"))
             record(stream, "__meta__/__convention__", np.array([4], "<i4"))
             for key, tensor in sorted(params.items()):
+                if isinstance(tensor, list):
+                    tensor = torch.cat(tensor)
+                    if tensor.ndim == 2:
+                        tensor = tensor.T
                 record(stream, key, tensor.float().numpy().astype("<f4", copy=False))
         bundle.rename(destination)
 

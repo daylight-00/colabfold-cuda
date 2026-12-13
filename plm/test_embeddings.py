@@ -9,7 +9,8 @@ import numpy as np
 
 
 def main():
-    widths = {"esmc-300m": 960, "esmc-600m": 1152, "esm3-small": 1536}
+    widths = {"esm2-8m": 320, "esm2-35m": 480, "esm2-150m": 640, "esm2-650m": 1280,
+              "esm2-3b": 2560, "esm2-15b": 5120, "esmc-300m": 960, "esmc-600m": 1152, "esm3-small": 1536}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", choices=widths)
     parser.add_argument("bundle", type=Path)

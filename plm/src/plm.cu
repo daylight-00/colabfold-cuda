@@ -1,5 +1,6 @@
 // Sequence-only residue embeddings from unquantized tower bundles.
 #include "../esmc.cuh"
+#include "../esm2.cuh"
 #include <fstream>
 #include <filesystem>
 #include <limits>
@@ -11,11 +12,18 @@ static int run(int argc, char** argv) {
   }
   const std::string model = argv[1], precision = argv[3];
   const bool esm3 = model == "esm3-small";
+  const bool isEsm2 = model.rfind("esm2-", 0) == 0;
   Esmc e{};
   if (model == "esmc-300m") e = {0, 960, 15, 2560, 30, 0};
   else if (model == "esmc-600m") e = {0, 1152, 18, 3072, 36, 0};
   else if (esm3) e = {0, 1536, 24, 4096, 48, 0};
-  else throw std::runtime_error("expected esmc-300m, esmc-600m or esm3-small");
+  else if (model == "esm2-8m") e = {0, 320, 20, 1280, 6, 0};
+  else if (model == "esm2-35m") e = {0, 480, 20, 1920, 12, 0};
+  else if (model == "esm2-150m") e = {0, 640, 20, 2560, 30, 0};
+  else if (model == "esm2-650m") e = {0, 1280, 20, 5120, 33, 0};
+  else if (model == "esm2-3b") e = {0, 2560, 40, 10240, 36, 0};
+  else if (model == "esm2-15b") e = {0, 5120, 40, 20480, 48, 0};
+  else throw std::runtime_error("unknown PLM: " + model);
   if (precision != "fp32" && precision != "tf32") throw std::runtime_error("expected fp32 or tf32");
   e.residualScale = float(sqrt(e.layers / 36.0));
   std::ifstream input(argv[4]);
@@ -31,8 +39,12 @@ static int run(int argc, char** argv) {
   }
   if (input.bad() || records.empty()) throw std::runtime_error("missing sequence data");
   std::filesystem::create_directories(argv[5]);
-  M.loadBundle(argv[2], "c");
-  if (lenW(towerKey("final_norm/scale")) != size_t(e.model) ||
+  M.loadBundle(argv[2], isEsm2 ? "e" : "c");
+  if (isEsm2) {
+    if (lenW("e/esm2/final_norm/scale") != size_t(e.model) ||
+        lenW("e/" + esm2::blockName(e.layers-1, "qkv", "weights")) != 3ull*e.model*e.model)
+      throw std::runtime_error("ESM2 model and weight bundle disagree");
+  } else if (lenW(towerKey("final_norm/scale")) != size_t(e.model) ||
       lenW(towerKey("blocks/0/fc2/weights")) != size_t(e.ffn)*e.model)
     throw std::runtime_error("model and weight bundle disagree");
   CB(cublasCreate(&H));
@@ -58,6 +70,13 @@ static int run(int argc, char** argv) {
     int* chain = scratch<int>("plm.chain", e.rows);
     CK(cudaMemcpyAsync(ids, host.data(), e.rows*sizeof(int), cudaMemcpyHostToDevice, STREAM));
     CK(cudaMemsetAsync(chain, 0, e.rows*sizeof(int), STREAM));
+    if (isEsm2) {
+      float* output = scratch<float>("esm2.result", s.size()*e.model);
+      esm2::embedChain({e.layers, e.model, e.heads, e.ffn, 0.88f}, ids, (int)s.size(), output, true);
+      writeNpy(std::string(argv[5]) + "/" + std::to_string(i) + ".npy",
+               download(output, s.size()*e.model), {s.size(), (size_t)e.model});
+      continue;
+    }
     esmcTower(e, ids, chain, [&](int layer, const float* state) {
       if (layer == e.layers)
         writeNpy(std::string(argv[5]) + "/" + std::to_string(i) + ".npy",

@@ -57,3 +57,25 @@ operations. Compare against `fp32` before adopting it for a new workload.
 
 Run `python plm/test_embeddings.py esmc-300m ./tower` to check both precision
 modes and compare a sequence processed in isolation and after a shorter input.
+
+### ESM2 checkpoints
+
+Convert the Hugging Face ESM2 `model.safetensors` file using the same
+`plm/convert.py` command above with the safetensors package installed.
+Use the original 33-token ESM2 vocabulary. Q/K/V weights are packed in FP32.
+The separate Chai-1 integration still consumes its original int8 tower.
+
+| CLI model | channels | blocks | head width |
+|---|---:|---:|---:|
+| esm2-8m | 320 | 6 | 16 |
+| esm2-35m | 480 | 12 | 24 |
+| esm2-150m | 640 | 30 | 32 |
+| esm2-650m | 1280 | 33 | 64 |
+| esm2-3b | 2560 | 36 | 64 |
+| esm2-15b | 5120 | 48 | 128 |
+
+The standalone path exports the final normalized residue states. All weights
+must fit on one GPU. The 8M, 35M and 150M paths were compared with Transformers
+on 15 and 68 residues. The larger configurations remain unverified.
+Run `python plm/test_esm2.py SNAPSHOT BUNDLE` with a local Transformers snapshot
+and the converted bundle to check FP32 relative L2 error.
