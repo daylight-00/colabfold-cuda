@@ -14,7 +14,7 @@ static int run(int argc, char** argv) {
   if (argc>1 && !strncmp(argv[1],"--",2)) return esm3forward::embeddings(argc,argv);
   bool attentions = argc == 7 && !strcmp(argv[1], "esm3-forward") && !strcmp(argv[6], "--attentions");
   if (argc != 6 && !attentions) {
-    fprintf(stderr, "usage: cf-plm MODEL BUNDLE fp32|tf32 SEQUENCES.txt OUTPUT_DIR\n");
+    fprintf(stderr, "usage: cf-plm MODEL BUNDLE fp32|tf32|bf16 SEQUENCES.txt OUTPUT_DIR\n");
     return 2;
   }
   const std::string model = argv[1], precision = argv[3];
@@ -25,8 +25,8 @@ static int run(int argc, char** argv) {
   const bool esm3 = model == "esm3-small";
   const bool isEsm2 = model.rfind("esm2-", 0) == 0;
   Esmc e{};
-  if (model == "esmc-300m") e = {0, 960, 15, 2560, 30, 0};
-  else if (model == "esmc-600m") e = {0, 1152, 18, 3072, 36, 0};
+  const bool esmc = model.rfind("esmc-", 0) == 0;
+  if (esmc) e = esm3forward::esmcSpec(model);
   else if (esm3) e = {0, 1536, 24, 4096, 48, 0};
   else if (model == "esm2-8m") e = {0, 320, 20, 1280, 6, 0};
   else if (model == "esm2-35m") e = {0, 480, 20, 1920, 12, 0};
@@ -35,7 +35,8 @@ static int run(int argc, char** argv) {
   else if (model == "esm2-3b") e = {0, 2560, 40, 10240, 36, 0};
   else if (model == "esm2-15b") e = {0, 5120, 40, 20480, 48, 0};
   else throw std::runtime_error("unknown PLM: " + model);
-  if (precision != "fp32" && precision != "tf32") throw std::runtime_error("expected fp32 or tf32");
+  if (precision != "fp32" && precision != "tf32" && !(esmc && precision == "bf16"))
+    throw std::runtime_error("expected fp32 or tf32 (ESM-C also accepts bf16)");
   e.residualScale = float(sqrt(e.layers / 36.0));
   std::ifstream input(argv[4]);
   if (!input) throw std::runtime_error("cannot read sequence file");
@@ -51,7 +52,8 @@ static int run(int argc, char** argv) {
   if (input.bad() || records.empty()) throw std::runtime_error("missing sequence data");
   std::filesystem::create_directories(argv[5]);
   M.loadBundle(argv[2], isEsm2 ? "e" : "c");
-  if (isEsm2) {
+  if (esmc) esm3forward::validateWeights(&e);
+  else if (isEsm2) {
     if (lenW("e/esm2/final_norm/scale") != size_t(e.model) ||
         lenW("e/" + esm2::blockName(e.layers-1, "qkv", "weights")) != 3ull*e.model*e.model)
       throw std::runtime_error("ESM2 model and weight bundle disagree");
@@ -61,7 +63,10 @@ static int run(int argc, char** argv) {
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
   if (precision == "tf32") CB(cublasSetMathMode(H, CUBLAS_TF32_TENSOR_OP_MATH));
-  for (int i = 0; i < (int)M.segs.size(); ++i) M.upload(i);
+  TowerPrecision mode = precision == "bf16" ? TowerPrecision::BF16 :
+                        precision == "tf32" ? TowerPrecision::TF32 : TowerPrecision::FP32;
+  if (esmc) mode = esm3forward::uploadTower(mode, false);
+  else for (int i = 0; i < (int)M.segs.size(); ++i) M.upload(i);
   float* table = nullptr;
   if (esm3) {
     // Precomputed default tracks for sequence-only ESM3 Small Open, including BOS/EOS.
@@ -73,6 +78,10 @@ static int run(int argc, char** argv) {
   }
   for (size_t i = 0; i < records.size(); ++i) {
     const std::string& s = records[i];
+    if (esmc) {
+      esm3forward::embedOne(s, {}, std::string(argv[5]) + "/" + std::to_string(i) + ".npy", mode, &e);
+      continue;
+    }
     std::vector<int> host{0};
     for (char c : s) host.push_back(4 + (int)alphabet.find(c));
     host.push_back(2);

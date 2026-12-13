@@ -370,7 +370,7 @@ struct Entry { char kind; size_t offset, length; double value; int seg; size_t d
 // 2.9 GB from 0.35 GB of bundles, and a 2-vCPU Colab VM spent minutes making it). The decode is
 // shared/weights/dtype.js's, to the bit: code * scale + zero in double, rounded once to float32.
 struct BRec { int file; size_t byteOffset, scaleOffset, zeroOffset, elements, dst, first = 0; int kind, bits, block;
-               int round16 = 0, accumulate = 0, addRec = -1; size_t rows = 0; int rowBlocks = 0; };
+               int round16 = 0, accumulate = 0, addRec = -1; size_t rows = 0; int rowBlocks = 0; bool bf16Output = false; };
 // kind: 0 float32, 1 float16, 2 int8 (symmetric), 3 packed int<bits> (asymmetric), 4 zeros (a map's `z`),
 // 5 gathered (a map's `p` lines: parts of bundle tensors decoded into scratch, see GPart),
 // 6 int8 as af3-any-model's blobs store it (a float32 scale per CHANNEL of the last axis, `block` of them, and per
@@ -462,7 +462,7 @@ struct Json {
   }
 };
 // the decode, one tensor of the shard a blockIdx.y
-struct BDecode { unsigned long long src, dst, n, scale, zero, first, rows; int kind, bits, block, flags, rowBlocks; };   // flags: 1 round16, 2 accumulate
+struct BDecode { unsigned long long src, dst, n, scale, zero, first, rows; int kind, bits, block, flags, rowBlocks; };   // flags: 1 round16, 2 accumulate, 4 store BF16
 __device__ __forceinline__ float bundleHalf(const unsigned char* __restrict__ p) {
   unsigned short h = (((uintptr_t)p & 1) == 0) ? __ldg(reinterpret_cast<const unsigned short*>(p))
                                                : (unsigned short)(__ldg(p) | (__ldg(p + 1) << 8));
@@ -525,6 +525,10 @@ bundleDecodeK(const unsigned char* __restrict__ raw, const BDecode* __restrict__
       v = (float)__dadd_rn(__dmul_rn((double)code, scale), zero);
     }
     if (flags & 1) v = __half2float(__float2half_rn(v));
+    if (flags & 4) {
+      reinterpret_cast<__nv_bfloat16*>(out + dst)[o] = __float2bfloat16_rn(v);
+      continue;
+    }
     out[dst + o] = (flags & 2) ? __fadd_rn(out[dst + o], v) : v;
   }
 }
@@ -1277,8 +1281,8 @@ struct Model {
         if (b.file == (int)fi || (b.kind == 4 && fi == 0))
           for (size_t off = 0; off < b.elements || (off == 0 && b.elements == 0); off += BDECODE_CHUNK) {
             size_t cnt = std::min<size_t>(BDECODE_CHUNK, b.elements - off);
-            table.push_back({b.byteOffset, b.dst + off, cnt, b.scaleOffset, b.zeroOffset, b.first + off, b.rows, b.kind, b.bits, b.block,
-                             b.round16 | (b.accumulate << 1), b.rowBlocks});
+            table.push_back({b.byteOffset, b.dst + (b.bf16Output ? off/2 : off), cnt, b.scaleOffset, b.zeroOffset, b.first + off, b.rows, b.kind, b.bits, b.block,
+                             b.round16 | (b.accumulate << 1) | (int(b.bf16Output) << 2), b.rowBlocks});
             if (b.elements == 0) break;
           }
       if (!table.empty()) {
@@ -1552,6 +1556,7 @@ struct Model {
   // the device copy of an entry: one allocation and one copy per file
   const float* dev(const std::string& k) {
     const Entry& e = at(k);
+    if (e.kind == 'b') throw std::runtime_error("expected FP32 weight: " + k);
     Segment& s = segs[e.seg];
     if (!s.device) {
       if (devMalloc(&s.device, std::max<size_t>(s.deviceBytes, 4)) != cudaSuccess || !copyUp(s)) {
@@ -2687,6 +2692,10 @@ __global__ void toBf16WK(const float* __restrict__ in, __nv_bfloat16* __restrict
 }
 // a weight's bf16 copy (a GEMM whose operands and output are bf16: a product accumulated straight into a bf16 pair)
 inline const __nv_bfloat16* Wbf(const std::string& k) {
+  if (M.has(k) && M.at(k).kind == 'b') {
+    const auto& e = M.at(k);
+    return reinterpret_cast<const __nv_bfloat16*>(M.segs[e.seg].device + e.devOffset);
+  }
   // 🔴 A DERIVED WEIGHT, FORGOTTEN WITH THE OTHERS: ef2 warms up while its weights are still arriving, and its
   // bf16-pair trunk (every input past 80 tokens) reads each block's transition through this. Kept, a copy made from
   // a half-uploaded block was that block's for good - 1BRS through ESMFold2 at pLDDT 28.6 and 13.2 A where it is 94.1

@@ -135,8 +135,54 @@ def tower_params(checkpoint):
     return model, params, state
 
 
+def esmc6_params(index):
+    """Read Biohub's split-projection safetensors, keeping shard storage file-backed."""
+    from safetensors import safe_open
+
+    mapping = json.loads(index.read_text())["weight_map"]
+    state = {}
+    for filename in sorted(set(mapping.values())):
+        if Path(filename).name != filename or not filename.endswith(".safetensors"):
+            raise ValueError("invalid ESM-C shard name")
+        with safe_open(index.parent / filename, framework="pt", device="cpu") as shard:
+            if set(shard.keys()) != {k for k, name in mapping.items() if name == filename}:
+                raise ValueError(f"shard keys disagree with index for {filename}")
+            for k in shard.keys():
+                if k.startswith("esmc."):
+                    state[k] = shard.get_tensor(k)
+
+    def take(key, *shape):
+        value = state.pop("esmc." + key, None)
+        if value is None or value.shape != shape or value.dtype != torch.float32:
+            raise ValueError(f"expected split FP32 ESM-C 6B tensor {key} of shape {shape}")
+        return value
+
+    d, f = 2560, 6912
+    params = {"embed/weights": take("embed_tokens.weight", 64, d),
+              "final_norm/scale": take("norm.weight", d)}
+    for i in range(80):
+        src = f"layers.{i}."
+        dst = f"blocks/{i}/"
+        for suffix, leaf in (("weight", "scale"), ("bias", "offset")):
+            params[dst+"attn_norm/"+leaf] = take(src+"input_layernorm."+suffix, d)
+            params[dst+"ffn_norm/"+leaf] = take(src+"post_attention_layernorm."+suffix, d)
+        attn = src+"self_attn."
+        for qk in ("q", "k"):
+            params[dst+qk+"_norm/scale"] = take(attn+qk+"_norm.weight", d)
+        # The writer concatenates rows and transposes one projection at a time.
+        params[dst+"qkv/weights"] = [take(attn+k+"_proj.weight", d, d) for k in ("q", "k", "v")]
+        params[dst+"attn_out/weights"] = take(attn+"o_proj.weight", d, d).T
+        params[dst+"fc1/weights"] = [take(src+"mlp."+k+"_proj.weight", f, d) for k in ("gate", "up")]
+        params[dst+"fc2/weights"] = take(src+"mlp.down_proj.weight", d, f).T
+    if state:
+        raise ValueError(f"unexpected ESM-C tensor {next(iter(state))}")
+    return params
+
+
 def convert(checkpoint, destination):
-    if checkpoint.suffix == ".safetensors" or checkpoint.name == "pytorch_model.bin.index.json":
+    if checkpoint.name == "model.safetensors.index.json":
+        model, params = "6b", esmc6_params(checkpoint)
+    elif checkpoint.suffix == ".safetensors" or checkpoint.name == "pytorch_model.bin.index.json":
         model, params = esm2_params(checkpoint)
     else:
         model, params, state = tower_params(checkpoint)

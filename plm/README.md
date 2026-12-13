@@ -97,6 +97,7 @@ checkpoint's numerical precision limits. Runtime uses CUDA without PyTorch.
 |---|---:|---|
 | esmc-300m | 960 | after final normalization |
 | esmc-600m | 1152 | after final normalization |
+| esmc-6b | 2560 | after final normalization |
 | esm3-small | 1536 | before final normalization, default tracks only |
 
 Supply one uppercase sequence per line, without FASTA headers or whitespace.
@@ -105,8 +106,22 @@ Use a fresh output directory. Each array has shape (residues, channels),
 excludes BOS/EOS and uses FP32 storage. Select `tf32` to allow TF32 cuBLAS
 operations. Compare against `fp32` before adopting it for a new workload.
 
-Run `python plm/test_embeddings.py esmc-300m ./tower` to check both precision
-modes and compare a sequence processed in isolation and after a shorter input.
+For Biohub ESM-C 6B, install `safetensors` and keep the original FP32 shards beside their index.
+Use a separate directory for each standalone bundle.
+
+```sh
+python plm/convert.py ESMC-6B/model.safetensors.index.json ./tower-6b
+./cf-plm --model=esmc-6b --bundle=./tower-6b --inputs=sequences.jsonl --tf32 --out=outputs
+```
+
+ESM-C accepts `--sequence`, `--input` or `--inputs` with the ESM3 interface described above.
+Each JSON record contains only a `sequence` string.
+Use `--exact` (default), `--tf32` or `--fast` for the positional modes `fp32`, `tf32` and `bf16`, respectively.
+On supported GPUs, `--fast` decodes projection weights directly to BF16 and uses BF16 projection inputs with FP32 accumulation.
+The output stays FP32.
+ESMFold2 and Chai-1 retain their existing integrated weight paths.
+
+Run `python plm/test_embeddings.py esmc-300m ./tower` to compare isolated and multi-record inference across precision modes.
 
 ### ESM2 checkpoints
 
