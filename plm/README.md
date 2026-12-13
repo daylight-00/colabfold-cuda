@@ -30,22 +30,40 @@ Development notes: [dev/plm.md](../dev/plm.md).
 
 ## ESM3 Small Open residue embeddings
 
-Build with `bash build.sh plm`. Convert the two local checkpoints once with
-PyTorch and the compression dependencies in [esm3](../esm3/README.md).
-The combined FP32 bundle omits prediction heads and decoders. It includes
-the structure encoder for both input modes. Sequence-only jobs skip its execution.
+Build with `bash build.sh plm`. Install the [standard embedding weights](https://huggingface.co/daylight-00/af3-any-model#installation) under `~/.cache/localfold/af3am-esm3/` or `<weights-dir>/af3am-esm3/`.
+For an alternative cache root use `--weights-dir=DIR`. Use `--bundle=DIR` for a specific bundle, including legacy FP32 or optional INT8 files.
+Use a fresh directory per bundle to avoid stale decompression caches.
+
+```sh
+./cf-plm --model=esm3-small --sequence="$SEQ" --out=sequence
+./cf-plm --model=esm3-small --input=protein.json --out=structure
+./cf-plm --model=esm3-small --inputs=proteins.jsonl --tf32 --out=states
+```
+
+Single inputs write `<prefix>_embeddings.npy` (default prefix `esm3`).
+For multiple inputs use one JSON object per line and a new output directory.
+The process loads weights once and writes `0.npy`, `1.npy`, ... in order, processing each chain independently.
+A failed run can leave completed files in the directory.
+Each array contains [L, 1536] FP32 values before final normalization, excluding BOS and EOS.
+
+| Option | Backbone projections | Use |
+|---|---|---|
+| `--exact` (default) | FP32 | Reference runs and compatibility with previous exports |
+| `--tf32` | Allow TensorFloat-32 | Higher throughput with smaller observed deviations than BF16 |
+| `--fast` | BF16 with FP32 accumulation | Throughput on supported GPUs with sufficient conversion workspace |
+
+All three modes keep structure tokenization and attention score products in FP32.
+Fast mode warns and falls back to FP32 if BF16 kernels or conversion workspace are unavailable.
+The INT8 file saves disk space and is dequantized on load. Use standard weights for reference comparisons.
+
+To convert local checkpoints, use the [ESM3 converter](../esm3/README.md).
+Choose `--storage native` to preserve checkpoint precision or `--storage int8` for selective quantization. Omitting the storage option retains the original FP32 export.
 
 ```sh
 W="$SNAPSHOT/data/weights"
-python esm3/convert.py --embeddings-only "$W/esm3_structure_encoder_v0.pth" \
+python esm3/convert.py --embeddings-only "$W/esm3_structure_encoder_v0.pth" --storage native \
     "$W/esm3_sm_open_v1.pth" esm3-bundle
-./cf-plm --model=esm3-small --bundle=esm3-bundle --sequence="$SEQ" --out=sequence
-./cf-plm --model=esm3-small --bundle=esm3-bundle --input=protein.json --out=structure
 ```
-
-Each invocation writes `<prefix>_embeddings.npy` (default prefix `esm3`), an
-FP32 array of shape [L, 1536] before the output heads' final normalization.
-BOS and EOS are excluded. Inference uses the compiled executable alone.
 
 - Supply one uppercase protein sequence or a JSON object containing `sequence`
   and optional `coordinates`. Only single chains are supported.
@@ -57,6 +75,8 @@ BOS and EOS are excluded. Inference uses the compiled executable alone.
   C++ constructs frames and selects neighbours on the host.
 - Use `python esm3/test_residue_export.py "$SNAPSHOT" esm3-bundle` in the SDK
   environment to check FP32 parity, coordinate layouts and invalid inputs.
+- For all three modes, prepare references with `python plm/test_esm3.py refs --snapshot "$SNAPSHOT"` using esm 3.4.3 and its `data/1utn.pdb`.
+  Run `python plm/test_esm3.py refs --bundle esm3-bundle --require-bf16` for the standard bundle. Add `--int8` for the INT8 bundle. Omit `--require-bf16` to allow fallback.
 
 ## Standalone residue states
 

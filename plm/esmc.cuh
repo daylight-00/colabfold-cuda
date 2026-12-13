@@ -437,8 +437,23 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t 
   }
   gemmHPre(xh, Wh(towerKey(w)), Y, rows, in, out, beta, alpha);
 }
+enum class TowerPrecision { FP32, TF32, BF16 };
 inline void towerGemm(const float* X, const std::string& w, float* Y, size_t rows, int in, int out, float beta = 0.f,
-                      float alpha = 1.f) {
+                      float alpha = 1.f, TowerPrecision precision = TowerPrecision::FP32) {
+  if (precision == TowerPrecision::TF32) {
+    CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &alpha, Cw(w), CUDA_R_32F, out,
+                    X, CUDA_R_32F, in, &beta, Y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F_FAST_TF32,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    return;
+  }
+  if (precision == TowerPrecision::BF16) {
+    size_t n = rows * in;
+    auto* xb = scratch<__nv_bfloat16>("tower.xbf", n);
+    size_t threads = !(n & 3) && !((uintptr_t)X & 15) && !((uintptr_t)xb & 7) ? n / 4 : n;
+    toBf16WK<<<blocks(threads), 256, 0, STREAM>>>(X, xb, n);
+    linear(xb, Y, rows, in, out, towerKey(w), false, beta, alpha);
+    return;
+  }
   if (towerResident(w)) {
     __half* xh = scratch<__half>("gemmh.x", rows * in);
     toHalfK<<<blocks(rows * in), 256, 0, STREAM>>>(X, xh, rows * in);
@@ -470,7 +485,8 @@ __global__ void esmcPackQkvgK(const float* __restrict__ q, const float* __restri
 }
 inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const float2* cosSin = nullptr,
                       bool preAttnNorm = false, const std::function<void(float*)>& afterAttention = {},
-                      const std::function<void(const float*,size_t)>& onScores = {}) {
+                      const std::function<void(const float*,size_t)>& onScores = {},
+                      TowerPrecision precision = TowerPrecision::FP32) {
   std::string B = "blocks/" + std::to_string(layer) + "/";
   size_t R = e.rows; int C = e.model;
   bool useHalf = FAST || towerResident(B + "qkv/weights");
@@ -482,7 +498,7 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
   } else {
     float* xn = scratch<float>("esmc.xn", R * C);
     if (!preAttnNorm) layerNorm<float>(x, xn, R, C, Cw(B + "attn_norm/scale"), Cw(B + "attn_norm/offset"));
-    towerGemm(xn, B + "qkv/weights", qkv, R, C, 3 * C);
+    towerGemm(xn, B + "qkv/weights", qkv, R, C, 3 * C, 0.f, 1.f, precision);
   }
   float* q = scratch<float>("esmc.q", R * C); float* k = scratch<float>("esmc.k", R * C);
   const float* qScale = Cw(B + "q_norm/scale");
@@ -541,7 +557,7 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
                                    (int)R, (long long)R * R, &zero, ctx + h0 * 64, C, 64, g));
     }
   }
-  towerGemm(ctx, B + "attn_out/weights", x, R, C, C, 1.f, 1.f / e.residualScale);   // x + f(x) / sqrt(layers / 36)
+  towerGemm(ctx, B + "attn_out/weights", x, R, C, C, 1.f, 1.f / e.residualScale, precision);   // x + f(x) / sqrt(layers / 36)
   }
   if (afterAttention) afterAttention(x);
   float* h = scratch<float>("esmc.h", R * 2 * e.ffn);
@@ -556,9 +572,9 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
     float* xn = scratch<float>("esmc.xn", R * C);
     float* g = scratch<float>("esmc.g", R * e.ffn);
     layerNorm<float>(x, xn, R, C, Cw(B + "ffn_norm/scale"), Cw(B + "ffn_norm/offset"));
-    towerGemm(xn, B + "fc1/weights", h, R, C, 2 * e.ffn);
+    towerGemm(xn, B + "fc1/weights", h, R, C, 2 * e.ffn, 0.f, 1.f, precision);
     swigluK<float><<<blocks((e.ffn & 3) == 0 ? R * (size_t)(e.ffn >> 2) : R * e.ffn), 256, 0, STREAM>>>(h, g, R, e.ffn);
-    towerGemm(g, B + "fc2/weights", x, R, e.ffn, C, 1.f, 1.f / e.residualScale);
+    towerGemm(g, B + "fc2/weights", x, R, e.ffn, C, 1.f, 1.f / e.residualScale, precision);
   }
 }
 

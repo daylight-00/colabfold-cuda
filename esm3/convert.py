@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plm"))
 from convert import BLOCK, compressed, record, tower_params
 
 
-def export(checkpoint, destination, encoder=None):
+def export(checkpoint, destination, encoder=None, storage=None):
     if destination.exists():
         raise FileExistsError(destination)
     name, params, state = tower_params(checkpoint)
@@ -38,7 +38,8 @@ def export(checkpoint, destination, encoder=None):
         params.update(encoder_params(encoder))
         # Embeddings are returned before the output heads' normalization.
         del params["final_norm/scale"]
-    write_bundle(params, destination, "esm3-embeddings" if encoder else "esm3-forward")
+    model = "esm3-embeddings" if encoder else "esm3-forward"
+    write_bundle(params, destination, model, storage)
 
 
 def export_encoder(checkpoint, destination):
@@ -110,16 +111,40 @@ def export_function(checkpoint, destination):
     write_bundle(params, destination, "esm3-function")
 
 
-def write_bundle(params, destination, model):
+def quantize(matrix):
+    """Match colabfold-jax converters/quantise.py for ESM3's 128-row-aligned matrices."""
+    x = matrix.float().numpy()
+    norm = np.linalg.norm(x.astype(np.float64))
+    for rows in (128, 64, 32, 16):
+        blocks = x.reshape(-1, rows, x.shape[1])
+        scale = np.abs(blocks).max(axis=1) / 127.0
+        scale[scale == 0] = 1.0
+        q = np.rint(blocks / scale[:, None, :]).clip(-127, 127).astype(np.int8)
+        error = blocks - q * scale[:, None, :]
+        if rows == 16 or np.linalg.norm(error.astype(np.float64)) <= 0.01 * norm:
+            return q.reshape(x.shape), scale
+
+
+def write_bundle(params, destination, model, storage=None):
+    if storage:
+        model = "esm3"
+    filename = "esm3.int8.bin.zst" if storage == "int8" else f"{model}.bin.zst"
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as tmp:
         bundle = Path(tmp) / "bundle"
         bundle.mkdir()
-        with compressed(bundle / f"{model}.bin.zst") as stream:
+        with compressed(bundle / filename) as stream:
             record(stream, "__meta__/__identifier__", np.frombuffer(model.encode().ljust(64, b"\0"), "u1"))
             record(stream, "__meta__/__convention__", np.array([4], "<i4"))
             for key, tensor in sorted(params.items()):
-                record(stream, key, tensor.float().numpy().astype("<f4", copy=False))
+                if storage == "int8" and key.startswith("blocks/") and key.endswith("/weights"):
+                    q, scale = quantize(tensor)
+                    record(stream, key, q)
+                    record(stream, key + "__q_scale", scale)
+                elif storage and tensor.dtype == torch.bfloat16:
+                    record(stream, key, tensor.view(torch.uint16).numpy().astype("<u2", copy=False))
+                else:
+                    record(stream, key, tensor.float().numpy().astype("<f4", copy=False))
         bundle.rename(destination)
 
 
@@ -132,7 +157,11 @@ if __name__ == "__main__":
     mode.add_argument("--structure-encoder", action="store_true")
     mode.add_argument("--structure-decoder", action="store_true")
     mode.add_argument("--function-decoder", action="store_true")
+    parser.add_argument("--storage", choices=("native", "int8"),
+                        help="embedding bundle storage (default: legacy FP32)")
     args = parser.parse_args()
+    if args.storage and not args.embeddings_only:
+        parser.error("--storage requires --embeddings-only")
     convert = export
     if args.structure_encoder:
         convert = export_encoder
@@ -141,6 +170,6 @@ if __name__ == "__main__":
     elif args.function_decoder:
         convert = export_function
     if args.embeddings_only:
-        export(args.checkpoint, args.destination, args.embeddings_only)
+        export(args.checkpoint, args.destination, args.embeddings_only, args.storage)
     else:
         convert(args.checkpoint, args.destination)

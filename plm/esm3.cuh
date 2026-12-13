@@ -93,18 +93,18 @@ __global__ void addBias(float* x, const float* bias, int count, int width, bool 
   x[i]=gelu ? 0.5f*a*(1.f+erff(a*0.7071067811865475f)) : a;
 }
 
-inline void geometricBlock(float* x, const Row* rows, const Esmc& e) {
+inline void geometricBlock(float* x, const Row* rows, const Esmc& e, TowerPrecision precision) {
   int n=e.rows;
   float* norm=scratch<float>("geom.norm", n*C);
   float* proj=scratch<float>("geom.proj", n*3840);
   auto* vec=scratch<float3>("geom.vectors", n*1280);
   float* ctx=scratch<float>("geom.ctx", n*768);
   layerNorm(x,norm,n,C,Cw("geom/s_norm"),nullptr);
-  towerGemm(norm,"geom/proj",proj,n,C,3840);
+  towerGemm(norm,"geom/proj",proj,n,C,3840,0.f,1.f,precision);
   project<Heads><<<blocks(n*1280),256,0,STREAM>>>(rows,proj,vec,n);
   geometry<Heads><<<blocks(n*Heads*32),256,0,STREAM>>>(rows,vec,ctx,n,n,Cw("geom/rotation_scale_per_head"),
                                                Cw("geom/distance_scale_per_head"));
-  towerGemm(ctx,"geom/out_proj",x,n,768,C,1.f,1.f/e.residualScale);
+  towerGemm(ctx,"geom/out_proj",x,n,768,C,1.f,1.f/e.residualScale,precision);
 }
 
 inline void heads(const float* state, size_t n, const std::string& dir) {
@@ -128,7 +128,8 @@ inline void heads(const float* state, size_t n, const std::string& dir) {
   }
 }
 
-inline const float* backbone(const std::vector<Row>& host, const std::string& dir = {}, bool attentions = false) {
+inline const float* backbone(const std::vector<Row>& host, const std::string& dir = {}, bool attentions = false,
+                             TowerPrecision precision = TowerPrecision::FP32) {
   int n = (int)host.size();
   bool framed=false;
   auto check=[](int id,int limit) {
@@ -165,8 +166,8 @@ inline const float* backbone(const std::vector<Row>& host, const std::string& di
   }
   for (int l=0; l<e.layers; ++l)
     esmcBlock(e,x,chain,l,rope,false,[&](float* state) {
-      if (!l && framed) geometricBlock(state,rows,e);
-    },capture);
+      if (!l && framed) geometricBlock(state,rows,e,precision);
+    },capture,precision);
   if (attentions) stream.close();
   return x;
 }
