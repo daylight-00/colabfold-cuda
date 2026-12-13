@@ -1,16 +1,25 @@
 // Sequence-only residue embeddings from unquantized tower bundles.
 #include "../esmc.cuh"
 #include "../esm2.cuh"
+#include "../esm3.cuh"
+#include "../esm3_encoder.cuh"
+#include "../esm3_decoder.cuh"
+#include "../esm3_function.cuh"
 #include <fstream>
 #include <filesystem>
 #include <limits>
 
 static int run(int argc, char** argv) {
-  if (argc != 6) {
+  bool attentions = argc == 7 && !strcmp(argv[1], "esm3-forward") && !strcmp(argv[6], "--attentions");
+  if (argc != 6 && !attentions) {
     fprintf(stderr, "usage: cf-plm MODEL BUNDLE fp32|tf32 SEQUENCES.txt OUTPUT_DIR\n");
     return 2;
   }
   const std::string model = argv[1], precision = argv[3];
+  if (model == "esm3-function" && precision == "fp32") return esm3forward::functionDecoder(argv[2],argv[4],argv[5]);
+  if (model == "esm3-decode" && precision == "fp32") return esm3forward::structureDecoder(argv[2],argv[4],argv[5]);
+  if (model == "esm3-encode" && precision == "fp32") return esm3forward::structureEncoder(argv[2],argv[4],argv[5]);
+  if (model == "esm3-forward") return esm3forward::run(argv[2], precision, argv[4], argv[5], attentions);
   const bool esm3 = model == "esm3-small";
   const bool isEsm2 = model.rfind("esm2-", 0) == 0;
   Esmc e{};

@@ -469,7 +469,8 @@ __global__ void esmcPackQkvgK(const float* __restrict__ q, const float* __restri
   row[3 * C + c] = __float2half(65504.f);
 }
 inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const float2* cosSin = nullptr,
-                      bool preAttnNorm = false) {
+                      bool preAttnNorm = false, const std::function<void(float*)>& afterAttention = {},
+                      const std::function<void(const float*,size_t)>& onScores = {}) {
   std::string B = "blocks/" + std::to_string(layer) + "/";
   size_t R = e.rows; int C = e.model;
   bool useHalf = FAST || towerResident(B + "qkv/weights");
@@ -535,12 +536,14 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
       CB(cublasSgemmStridedBatched(H, CUBLAS_OP_T, CUBLAS_OP_N, (int)R, (int)R, 64, &one, k + h0 * 64, C, 64, q + h0 * 64, C, 64, &zero,
                                    S, (int)R, (long long)R * R, g));
       softmaxSeq(S, seq, (int)R, (int)(g * R), 0.125f);
+      if (onScores) onScores(S, g*R*R);
       CB(cublasSgemmStridedBatched(H, CUBLAS_OP_N, CUBLAS_OP_N, 64, (int)R, (int)R, &one, qkv + 2 * C + h0 * 64, 3 * C, 64, S,
                                    (int)R, (long long)R * R, &zero, ctx + h0 * 64, C, 64, g));
     }
   }
   towerGemm(ctx, B + "attn_out/weights", x, R, C, C, 1.f, 1.f / e.residualScale);   // x + f(x) / sqrt(layers / 36)
   }
+  if (afterAttention) afterAttention(x);
   float* h = scratch<float>("esmc.h", R * 2 * e.ffn);
   if (useHalf) {
     half* xnh = scratch<half>("esmc.xnh", R * C);

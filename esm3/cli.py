@@ -8,10 +8,13 @@ from tempfile import TemporaryDirectory
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["forward", "encode", "decode", "generate"])
+    parser.add_argument("action", choices=["forward", "encode", "decode", "generate", "function-logits"])
     parser.add_argument("input", type=Path, help="protein JSON, PDB, or encoded NPZ")
     parser.add_argument("output", type=Path, help="new output directory")
-    parser.add_argument("--snapshot", type=Path, required=True, help="local root containing data/weights")
+    backend = parser.add_mutually_exclusive_group(required=True)
+    backend.add_argument("--snapshot", type=Path, help="SDK root containing data/weights")
+    backend.add_argument("--native-bundle", type=Path, help="CUDA weights for encode, forward, decode or function-logits")
+    parser.add_argument("--precision", choices=("fp32", "tf32"))
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--attentions", action="store_true")
     parser.add_argument("--config", type=Path, help="SDK GenerationConfig JSON")
@@ -25,6 +28,32 @@ def main():
         parser.error("--attentions requires forward")
     if args.action == "decode" and args.input.suffix != ".npz":
         parser.error("decode requires encoded NPZ")
+    if args.action == "function-logits":
+        if not args.native_bundle or args.precision == "tf32" or args.device != "cuda" or args.input.suffix != ".npz":
+            parser.error("function-logits requires native CUDA FP32 and token NPZ")
+        from native import function_logits
+        function_logits(args.input, args.output, args.native_bundle)
+        return
+    if args.native_bundle:
+        if args.action == "decode":
+            if args.precision == "tf32" or args.device != "cuda":
+                parser.error("native decode requires CUDA FP32")
+            from native import decode
+            decode(args.input, args.output, args.native_bundle)
+            return
+        if args.action == "encode":
+            if args.input.suffix.lower() not in (".json", ".pdb") or args.precision == "tf32" or args.device != "cuda":
+                parser.error("native encode requires JSON or PDB and CUDA FP32")
+            from native import encode
+            encode(args.input, args.output, args.native_bundle)
+            return
+        if args.action != "forward" or args.input.suffix not in (".npz", ".json") or args.device != "cuda":
+            parser.error("native forward requires JSON or encoded NPZ and cuda")
+        from native import forward
+        forward(args.input, args.output, args.native_bundle, args.precision or "fp32", args.attentions)
+        return
+    if args.precision == "tf32":
+        parser.error("--precision tf32 requires --native-bundle")
     root = args.snapshot.resolve()
     if not (root / "data/weights/esm3_sm_open_v1.pth").is_file():
         parser.error("missing ESM3 Small Open weights")
@@ -86,6 +115,9 @@ def main():
                     tokens = model.generate(tokens, config)
                     if not isinstance(tokens, ESMProteinTensor):
                         raise RuntimeError(str(tokens))
+                # The SDK constructs its decoder lazily in the checkpoint dtype (BF16).
+                if args.precision == "fp32" and tokens.structure is not None:
+                    model.get_structure_decoder().float()
                 decoded = model.decode(tokens)
                 if decoded.coordinates is not None:
                     decoded.to_pdb(str(dest / "structure.pdb"))

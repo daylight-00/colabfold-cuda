@@ -62,6 +62,9 @@ modes and compare a sequence processed in isolation and after a shorter input.
 
 Convert the Hugging Face ESM2 `model.safetensors` file using the same
 `plm/convert.py` command above with the safetensors package installed.
+For sharded PyTorch checkpoints, pass `pytorch_model.bin.index.json` as the
+input and keep all listed .bin files alongside it. Conversion checks shard
+keys against the index and memory-maps weights on the CPU.
 Use the original 33-token ESM2 vocabulary. Q/K/V weights are packed in FP32.
 The separate Chai-1 integration still consumes its original int8 tower.
 
@@ -75,7 +78,12 @@ The separate Chai-1 integration still consumes its original int8 tower.
 | esm2-15b | 5120 | 48 | 128 |
 
 The standalone path exports the final normalized residue states. All weights
-must fit on one GPU. The 8M, 35M and 150M paths were compared with Transformers
-on 15 and 68 residues. The larger configurations remain unverified.
+must fit on one GPU. The 8M, 35M, 150M, 650M and 3B paths were compared with Transformers
+on 15 and 68 residues. 15B has kernel coverage only and needs a larger GPU for model validation.
 Run `python plm/test_esm2.py SNAPSHOT BUNDLE` with a local Transformers snapshot
 and the converted bundle to check FP32 relative L2 error.
+
+See [cf-esm3](../esm3/README.md) for the multimodal CUDA backend.
+The RoPE kernel test covers head widths 16, 24, 32, 64 and 128 with no
+checkpoints. Build it with
+`nvcc -std=c++17 -arch=native plm/test_rope.cu -lcublas -lcublasLt -o /tmp/test-rope`.

@@ -1,5 +1,6 @@
 """Pack local ESM checkpoint tensors into unquantized tower records."""
 import argparse
+import json
 import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -66,10 +67,28 @@ def default_tracks(state):
     raise RuntimeError("ESM3 encoder hook was not called")
 
 
-def esm2_params(checkpoint):
-    from safetensors.torch import load_file
+def read_esm2(checkpoint):
+    if checkpoint.suffix == ".safetensors":
+        from safetensors.torch import load_file
+        return load_file(checkpoint)
+    if checkpoint.name != "pytorch_model.bin.index.json":
+        raise ValueError("expected a safetensors file or a PyTorch shard index")
+    mapping = json.loads(checkpoint.read_text())["weight_map"]
+    result = {}
+    for name in sorted(set(mapping.values())):
+        if Path(name).name != name or not name.endswith(".bin"):
+            raise ValueError("invalid checkpoint shard name")
+        # Keep tensors file-backed, especially on hosts smaller than a 15B checkpoint.
+        shard = torch.load(checkpoint.parent / name, map_location="cpu", weights_only=True, mmap=True)
+        expected = {key for key, src in mapping.items() if src == name}
+        if set(shard) != expected:
+            raise ValueError(f"shard keys disagree with index for {name}")
+        result.update(shard)
+    return result
 
-    state = load_file(checkpoint)
+
+def esm2_params(checkpoint):
+    state = read_esm2(checkpoint)
     embed = state["esm.embeddings.word_embeddings.weight"]
     layers = sum(k.endswith(".attention.self.query.weight") for k in state)
     names = {(320, 6): "8m", (480, 12): "35m", (640, 30): "150m",
@@ -117,7 +136,7 @@ def tower_params(checkpoint):
 
 
 def convert(checkpoint, destination):
-    if checkpoint.suffix == ".safetensors":
+    if checkpoint.suffix == ".safetensors" or checkpoint.name == "pytorch_model.bin.index.json":
         model, params = esm2_params(checkpoint)
     else:
         model, params, state = tower_params(checkpoint)
