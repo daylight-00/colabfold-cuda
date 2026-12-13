@@ -28,6 +28,36 @@ on af3's kernels. A language model is a part a model plugs in, not a family.
 
 Development notes: [dev/plm.md](../dev/plm.md).
 
+## ESM3 Small Open residue embeddings
+
+Build with `bash build.sh plm`. Convert the two local checkpoints once with
+PyTorch and the compression dependencies in [esm3](../esm3/README.md).
+The combined FP32 bundle omits prediction heads and decoders. It includes
+the structure encoder for both input modes. Sequence-only jobs skip its execution.
+
+```sh
+W="$SNAPSHOT/data/weights"
+python esm3/convert.py --embeddings-only "$W/esm3_structure_encoder_v0.pth" \
+    "$W/esm3_sm_open_v1.pth" esm3-bundle
+./cf-plm --model=esm3-small --bundle=esm3-bundle --sequence="$SEQ" --out=sequence
+./cf-plm --model=esm3-small --bundle=esm3-bundle --input=protein.json --out=structure
+```
+
+Each invocation writes `<prefix>_embeddings.npy` (default prefix `esm3`), an
+FP32 array of shape [L, 1536] before the output heads' final normalization.
+BOS and EOS are excluded. Inference uses the compiled executable alone.
+
+- Supply one uppercase protein sequence or a JSON object containing `sequence`
+  and optional `coordinates`. Only single chains are supported.
+- Coordinates in Å must have one entry per residue, in sequence order.
+  Supply the N, CA and C triples or all 37 atom positions in atom37 order.
+  Use JSON null for a missing atom or residue. Omit the coordinates field
+  entirely for sequence-only inference.
+- CUDA computes structure tokens and geometric attention in the same process.
+  C++ constructs frames and selects neighbours on the host.
+- Use `python esm3/test_residue_export.py "$SNAPSHOT" esm3-bundle` in the SDK
+  environment to check FP32 parity, coordinate layouts and invalid inputs.
+
 ## Standalone residue states
 
 ```sh

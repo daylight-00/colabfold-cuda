@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plm"))
 from convert import BLOCK, compressed, record, tower_params
 
 
-def export(checkpoint, destination):
+def export(checkpoint, destination, encoder=None):
     if destination.exists():
         raise FileExistsError(destination)
     name, params, state = tower_params(checkpoint)
@@ -31,15 +31,23 @@ def export(checkpoint, destination):
         if key.startswith("transformer.blocks.0.geom_attn."):
             field = key.split("geom_attn.")[1].removesuffix(".weight")
             params["geom/" + field] = tensor.T if tensor.ndim == 2 else tensor
-        if key.startswith("output_heads."):
+        if encoder is None and key.startswith("output_heads."):
             _, head, layer, field = key.split(".")
             params[f"heads/{head}/{layer}/{field}"] = tensor.T if tensor.ndim == 2 else tensor
-    write_bundle(params, destination, "esm3-forward")
+    if encoder is not None:
+        params.update(encoder_params(encoder))
+        # Embeddings are returned before the output heads' normalization.
+        del params["final_norm/scale"]
+    write_bundle(params, destination, "esm3-embeddings" if encoder else "esm3-forward")
 
 
 def export_encoder(checkpoint, destination):
     if destination.exists():
         raise FileExistsError(destination)
+    write_bundle(encoder_params(checkpoint), destination, "esm3-encoder")
+
+
+def encoder_params(checkpoint):
     state = torch.load(checkpoint, weights_only=True, mmap=True, map_location="cpu")
     if state["codebook.embeddings"].shape != (4096, 128) or state["pre_vq_proj.weight"].shape != (128, 1024):
         raise ValueError("expected ESM3 structure encoder v0")
@@ -49,7 +57,7 @@ def export_encoder(checkpoint, destination):
             continue
         transpose = value.ndim == 2 and "embedding" not in name
         params["vq/" + name.replace(".", "/")] = value.T if transpose else value
-    write_bundle(params, destination, "esm3-encoder")
+    return params
 
 
 def export_decoder(checkpoint, destination):
@@ -120,6 +128,7 @@ if __name__ == "__main__":
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("destination", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--embeddings-only", type=Path, metavar="ENCODER", help="pack the backbone and structure encoder only")
     mode.add_argument("--structure-encoder", action="store_true")
     mode.add_argument("--structure-decoder", action="store_true")
     mode.add_argument("--function-decoder", action="store_true")
@@ -131,4 +140,7 @@ if __name__ == "__main__":
         convert = export_decoder
     elif args.function_decoder:
         convert = export_function
-    convert(args.checkpoint, args.destination)
+    if args.embeddings_only:
+        export(args.checkpoint, args.destination, args.embeddings_only)
+    else:
+        convert(args.checkpoint, args.destination)

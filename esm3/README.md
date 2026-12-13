@@ -3,8 +3,8 @@
 The ESM3 Small Open CLI provides two backends. Use the native CUDA backend for
 multimodal forward inference, structure encoding and decoding, and numeric
 function decoding. Use the upstream esm SDK for annotation labels, generation
-and reference inference. The lighter [cf-plm](../plm/README.md) sequence path exports only
-the per-residue states.
+and reference inference. For [native residue export](../plm/README.md#esm3-small-open-residue-embeddings),
+use cf-plm with a sequence or a sequence and coordinates.
 
 ## Native CUDA
 

@@ -128,15 +128,8 @@ inline void heads(const float* state, size_t n, const std::string& dir) {
   }
 }
 
-inline int run(const std::string& bundle, const std::string& precision, const std::string& path,
-               const std::string& dir, bool attentions) {
-  std::ifstream file(path,std::ios::binary|std::ios::ate);
-  auto size=file.tellg();
-  if (size<=0 || size%sizeof(Row) || size/sizeof(Row)>65536) throw std::runtime_error("invalid ESM3 row file");
-  int n=size/sizeof(Row);
-  std::vector<Row> host(n);
-  file.seekg(0);
-  if (!file.read((char*)host.data(),size)) throw std::runtime_error("short ESM3 input");
+inline const float* backbone(const std::vector<Row>& host, const std::string& dir = {}, bool attentions = false) {
+  int n = (int)host.size();
   bool framed=false;
   auto check=[](int id,int limit) {
     if (id<0 || id>=limit) throw std::runtime_error("invalid ESM3 track id");
@@ -148,16 +141,8 @@ inline int run(const std::string& bundle, const std::string& precision, const st
     for (int v:r.residue) check(v,1478);
     framed |= r.valid;
   }
-  if (precision!="fp32" && precision!="tf32") throw std::runtime_error("expected fp32 or tf32");
-  M.loadBundle(bundle,"c");
-  if (!M.has("c/geom/proj") || lenW("c/geom/proj")!=3840*C)
-    throw std::runtime_error("use the full esm3/convert.py bundle");
-  CB(cublasCreate(&H)); CB(cublasSetStream(H,STREAM));
-  if (precision=="tf32") CB(cublasSetMathMode(H,CUBLAS_TF32_TENSOR_OP_MATH));
-  for (int i=0; i<(int)M.segs.size(); ++i) M.upload(i);
-  std::filesystem::create_directories(dir);
   auto* rows=scratch<Row>("tracks.rows",n);
-  CK(cudaMemcpyAsync(rows,host.data(),size,cudaMemcpyHostToDevice,STREAM));
+  CK(cudaMemcpyAsync(rows,host.data(),host.size()*sizeof(Row),cudaMemcpyHostToDevice,STREAM));
   float* x=scratch<float>("tracks.x",n*C);
   encode<<<blocks(n*C),256,0,STREAM>>>(rows,x,n,Cw("embed/weights"),Cw("tracks/plddt"),
       Cw("tracks/structure_per_res_plddt"),Cw("tracks/structure_tokens"),Cw("tracks/ss8"),
@@ -183,6 +168,28 @@ inline int run(const std::string& bundle, const std::string& precision, const st
       if (!l && framed) geometricBlock(state,rows,e);
     },capture);
   if (attentions) stream.close();
+  return x;
+}
+
+inline int run(const std::string& bundle, const std::string& precision, const std::string& path,
+               const std::string& dir, bool attentions) {
+  std::ifstream file(path,std::ios::binary|std::ios::ate);
+  auto size=file.tellg();
+  if (size<=0 || size%sizeof(Row) || size/sizeof(Row)>65536) throw std::runtime_error("invalid ESM3 row file");
+  int n=size/sizeof(Row);
+  std::vector<Row> host(n);
+  file.seekg(0);
+  if (!file.read((char*)host.data(),size)) throw std::runtime_error("short ESM3 input");
+  if (precision!="fp32" && precision!="tf32") throw std::runtime_error("expected fp32 or tf32");
+  M.loadBundle(bundle,"c");
+  if (!M.has("c/geom/proj") || lenW("c/geom/proj")!=3840*C)
+    throw std::runtime_error("use the full esm3/convert.py bundle");
+  CB(cublasCreate(&H)); CB(cublasSetStream(H,STREAM));
+  if (precision=="tf32") CB(cublasSetMathMode(H,CUBLAS_TF32_TENSOR_OP_MATH));
+  for (int i=0; i<(int)M.segs.size(); ++i) M.upload(i);
+  if (!M.has("c/heads/sequence_head/0/weight")) throw std::runtime_error("expected full ESM3 forward bundle");
+  std::filesystem::create_directories(dir);
+  const float* x = backbone(host, dir, attentions);
   writeNpy(dir+"/embeddings.npy",download(x,n*C),{1,(size_t)n,C});
   heads(x,n,dir);
   releaseScratch();

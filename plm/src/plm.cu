@@ -3,6 +3,7 @@
 #include "../esm2.cuh"
 #include "../esm3.cuh"
 #include "../esm3_encoder.cuh"
+#include "../esm3_input.cuh"
 #include "../esm3_decoder.cuh"
 #include "../esm3_function.cuh"
 #include <fstream>
@@ -10,6 +11,7 @@
 #include <limits>
 
 static int run(int argc, char** argv) {
+  if (argc>1 && !strncmp(argv[1],"--",2)) return esm3forward::embeddings(argc,argv);
   bool attentions = argc == 7 && !strcmp(argv[1], "esm3-forward") && !strcmp(argv[6], "--attentions");
   if (argc != 6 && !attentions) {
     fprintf(stderr, "usage: cf-plm MODEL BUNDLE fp32|tf32 SEQUENCES.txt OUTPUT_DIR\n");
