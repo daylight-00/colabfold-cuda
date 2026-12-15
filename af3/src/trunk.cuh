@@ -900,9 +900,20 @@ __global__ void pairAddK(float* pair, const TX* x, size_t n, const float* bias =
   }
   if (i < n) pairSt<PT>(pair, i, pairLd<PT>(pair, i) + (bias ? toF(x[i]) + bias[i % C] : toF(x[i])));
 }
+// RF3 embedding mode keeps the single buffer in f32 and rounds at the residual boundaries.
+inline bool RF3_BF16_RESIDUALS = false;
+__global__ void roundBf16K(float* x, size_t n) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) x[i] = __bfloat162float(__float2bfloat16(x[i]));
+}
+inline void roundBf16(float* x, size_t n) {
+  roundBf16K<<<blocks(n), 256, 0, STREAM>>>(x, n);
+}
+
 // pair rows [r0, r0 + rows) += X W (X [rows, in] of T), chunked through a scratch product in bf16
 template <class T>
-inline void linearIntoPair(const T* X, float* pair, bool p16, size_t r0, size_t rows, int in, int C, const std::string& w) {
+inline void linearIntoPair(const T* X, float* pair, bool p16, size_t r0, size_t rows, int in, int C, const std::string& w,
+                           bool roundProduct = false) {
   if (!p16) { linear<T, float>(X, pair + r0 * C, rows, in, C, w, false, 1.f); return; }
   size_t per = std::max<size_t>(1, std::min(rows, CHUNK / C));
   float* tmp = scratch<float>("p16.tmp", per * C);
@@ -910,6 +921,7 @@ inline void linearIntoPair(const T* X, float* pair, bool p16, size_t r0, size_t 
   for (size_t a = 0; a < rows; a += per) {
     size_t r = std::min(per, rows - a), elems = r * C;
     linear<T, float>(X + a * in, tmp, r, in, C, w);
+    if (roundProduct) roundBf16(tmp, elems);
     pairAddK<__nv_bfloat16, float><<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(reinterpret_cast<float*>(base + a * C), tmp, elems);
   }
 }
@@ -955,6 +967,23 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
     ConstraintTable ct = chai1ConstraintTable("chai.trunk", E + "chaiRestraintTrunk", 0, C);
     WITH_PT(t.p16, addConstraintTable<PT>(t.pair, ct, 0, pairs, C));
   };
+  // Foundry adds relative positions and bonds to the initial pair before adding the recycled projection.
+  auto addPairFeatures = [&]() {
+    if (chai) { if (t.pass > 0) chaiRelEnc(); }      // (the first pass added it before the recycle term)
+    else WITH_PT(t.p16, relativeEncodingK<PT><<<blocks((C & 3) == 0 ? (hp * (C >> 2)) : (hp * C)), 256, 0, STREAM>>>(
+      Idev("batch.features.residueIndex"), Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"),
+      Idev("batch.features.entityId"), Idev("batch.features.symId"), W(E + "positionActivations"),
+      base, n, C, 32, 2, hf * C, (hf + hp) * C));
+    if (M.has("batch.bondMatrix")) {
+      // bond_embedding: bias-free, one input column (the token-pair contact); zero for a polymer
+      // without links
+      if (lenW(E + "bondEmbedding") != (size_t)C) { fprintf(stderr, "bondEmbedding is not 1 x %d\n", C); lfExit(1); }
+      WITH_PT(t.p16, bondEmbedK<PT><<<blocks((C & 3) == 0 ? (hp * (C >> 2)) : (hp * C)), 256, 0, STREAM>>>(base, Fdev("batch.bondMatrix"), W(E + "bondEmbedding"), hf + hp, C, hf * C));
+    }
+    bondTypeEmbed(base, hf + hp, C, E, t.p16, hf);
+    helicoContacts(base, hf + hp, C, E, t.p16, hf);
+  };
+  if (RF3_BF16_RESIDUALS) roundBf16(lr, (size_t)2 * n * C);
   if (chai && t.pass == 0) {
     // chai's first pass recycles z_init itself (chai1.py seeds the carry with the initial representation):
     // z = z_init + prev_embedding(LN(z_init)), z_init = left + right + the relative encoding - row by row in place
@@ -1012,36 +1041,25 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
       WITH_PT(t.p16, pairAddK<PT, float><<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(
         reinterpret_cast<float*>(reinterpret_cast<PT*>(t.pair) + r0 * C), prev, elems));
     }
-  } else if (t.pass == 0 && !M.has("oracle.trunk.stages.z_before_prev")) {
+  } else if (!RF3_BF16_RESIDUALS && t.pass == 0 && !M.has("oracle.trunk.stages.z_before_prev")) {
     float* prev0 = scratch<float>("emb.prev0", C);
     layerNormPairRows<T>(t.prevPair, t.p16, 0, ln, 1, C, E + "prevEmbeddingNormScale", E + "prevEmbeddingNormOffset");
     linear<T, float>(ln, prev0, 1, C, C, E + "prevEmbedding");
     WITH_PT(t.p16, outerSumK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C, prev0));
   } else {
     WITH_PT(t.p16, outerSumK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(left, right, t.pair, n, C));
+    if (RF3_BF16_RESIDUALS) addPairFeatures();
     onSeam("z_before_prev", t.pair, pairs * C);
     for (size_t r0 = 0; r0 < pairs; r0 += per) {
       size_t r = std::min(per, pairs - r0);
       layerNormPairRows<T>(t.prevPair, t.p16, r0, ln, r, C, E + "prevEmbeddingNormScale", E + "prevEmbeddingNormOffset");
-      linearIntoPair<T>(ln, t.pair, t.p16, r0, r, C, C, E + "prevEmbedding");
+      linearIntoPair<T>(ln, t.pair, t.p16, r0, r, C, C, E + "prevEmbedding", RF3_BF16_RESIDUALS);
     }
     if (tight) releaseScratch({ "p16." });     // (its chunk is not held into the template stack, which binds there)
   }
   }
   onSeam("z_after_prev", t.pair, pairs * C);
-  if (chai) { if (t.pass > 0) chaiRelEnc(); }      // (the first pass added it before the recycle term)
-  else WITH_PT(t.p16, relativeEncodingK<PT><<<blocks((C & 3) == 0 ? (hp * (C >> 2)) : (hp * C)), 256, 0, STREAM>>>(
-    Idev("batch.features.residueIndex"), Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"),
-    Idev("batch.features.entityId"), Idev("batch.features.symId"), W(E + "positionActivations"),
-    base, n, C, 32, 2, hf * C, (hf + hp) * C));
-  if (M.has("batch.bondMatrix")) {
-    // bond_embedding: bias-free, one input column (the token-pair contact); zero for a polymer
-    // without links
-    if (lenW(E + "bondEmbedding") != (size_t)C) { fprintf(stderr, "bondEmbedding is not 1 x %d\n", C); lfExit(1); }
-    WITH_PT(t.p16, bondEmbedK<PT><<<blocks((C & 3) == 0 ? (hp * (C >> 2)) : (hp * C)), 256, 0, STREAM>>>(base, Fdev("batch.bondMatrix"), W(E + "bondEmbedding"), hf + hp, C, hf * C));
-  }
-  bondTypeEmbed(base, hf + hp, C, E, t.p16, hf);
-  helicoContacts(base, hf + hp, C, E, t.p16, hf);
+  if (!RF3_BF16_RESIDUALS) addPairFeatures();
   onSeam("z_init_generic", t.pair, pairs * C);
   if (shortPair(pairs, C)) releaseScratch({ "emb.prevln", "emb.prevproj", "p16." });   // (not held into the template stack)
   templateEmbedding<T>(t, t.pair);     // its projection accumulated into the pair (it reads the pair first)
@@ -2336,10 +2354,13 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
   const bool parallel = M.flag("trunk.dialect.parallelPairformer");
   const float gateBias = parallel ? 1.f : 0.f;
   T* trn = parallel ? scratch<T>("st.trn", (size_t)n * Cs) : nullptr;
+  if (RF3_BF16_RESIDUALS) roundBf16(single, (size_t)n * Cs);
   auto singleTransition = [&]() {
+    if (RF3_BF16_RESIDUALS) roundBf16(single, (size_t)n * Cs);
     // (Mol-1's single outgrows f16 - 3e5 on 6MRR - and its transition's f16 widening overflows: dialect.js)
     if (!trn && M.flag("trunk.dialect.singleTransitionF32")) { transition<float>(single, n, Cs, 4, B + ".singleTransition"); return; }
     transition<T>(single, n, Cs, 4, B + ".singleTransition", trn);
+    if (RF3_BF16_RESIDUALS) roundBf16(single, (size_t)n * Cs);
   };
   size_t pairs = (size_t)n * n;
   std::string A = B + ".singleAttention";

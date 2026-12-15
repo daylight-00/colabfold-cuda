@@ -136,6 +136,7 @@ static int foldMain(int argc, char** argv) {
   // --af3-defaults: AlphaFold 3's own run_alphafold.py settings - 10 recycles (11 trunk passes) and
   // 5 diffusion samples - where the command does not set them; the plain defaults are the page's
   bool embeddingsOnly = false, pairFp32 = false, noEsm2 = false;
+  RF3_BF16_RESIDUALS = false;
   bool af3Defaults = false, modelDefaults = false, saveEmbeddings = false, saveDistogram = false;
   uint64_t seed = 42; std::string out = "fold.pdb", bundleDir, family, seedsArg, framesDir, esmBundle;
   bool waitInput = false;   // start up (CUDA, the weights on the device) while the input is still being exported
@@ -168,6 +169,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--frames=", 9)) framesDir = argv[i] + 9;   // each step's prediction, streamed (FrameStreamer)
     else if (!strcmp(argv[i], "--embeddings-only")) embeddingsOnly = saveEmbeddings = true;
     else if (!strcmp(argv[i], "--pair-precision=fp32")) pairFp32 = true;
+    else if (!strcmp(argv[i], "--rf3-bf16-residuals")) RF3_BF16_RESIDUALS = true;
     else if (!strcmp(argv[i], "--no-esm2")) noEsm2 = true;
     else if (!strcmp(argv[i], "--save-embeddings")) saveEmbeddings = true;
     else if (!strcmp(argv[i], "--save-distogram")) saveDistogram = true;
@@ -183,6 +185,9 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;
     else if (!strcmp(argv[i], "--detach-output")) {}                              // (read below)
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }     // (as af2 and ef2 refuse one)
+  }
+  if (RF3_BF16_RESIDUALS && (family != "rosettafold3" || !embeddingsOnly || !fast || pairFp32 || !proc().noFp8)) {
+    fprintf(stderr, "--rf3-bf16-residuals requires rosettafold3 embeddings, fast, --no-fp8 and a bf16 pair\n"); return 1;
   }
   if ((pairFp32 || noEsm2) && !embeddingsOnly) {
     fprintf(stderr, "--pair-precision=fp32 and --no-esm2 require --embeddings-only\n"); return 1;
@@ -551,6 +556,9 @@ static int foldMain(int argc, char** argv) {
   const bool mcPossible = t.mcThreshold > 0 && mcOdds > 0;
   // the fold's pair in bf16 where every stack takes it (pair16Eligible)
   const bool want16 = fast && !pairFp32 && pair16Eligible(t);
+  if (RF3_BF16_RESIDUALS && (!want16 || t.inPlaceRecycle || mcPossible)) {
+    fprintf(stderr, "RF3 bf16 residuals require a bf16 pair with separate recycle storage and no MC dropout\n"); return 1;
+  }
   if (want16) printf("trunk: the pair in bf16\n");
   // 🔴 A TRUNK A SEED, WHERE THE TRUNK DEPENDS ON THE SEED. AlphaFold 3 runs its whole model once a seed, so every
   // seed's trunk draws its own MSA rows each pass (shared/af3/msa-draw.js); one trunk for every seed was the first
