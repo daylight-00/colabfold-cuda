@@ -190,6 +190,43 @@ inline size_t esmcBatchSize(const std::string& value) {
   return std::stoul(value);
 }
 
+// Only the tower is captured. The caller updates IDs and downloads a fresh
+// result for each record. Scratch addresses stay valid until the length changes.
+struct EsmcReplay {
+  cudaGraphExec_t exec = nullptr;
+  const float* output = nullptr;
+  size_t length = 0, consecutive = 0;
+
+  EsmcReplay() = default;
+  EsmcReplay(const EsmcReplay&) = delete;
+  EsmcReplay& operator=(const EsmcReplay&) = delete;
+  ~EsmcReplay() { reset(); }
+
+  void reset(size_t next = 0) {
+    if (exec) CK(cudaGraphExecDestroy(exec));
+    exec = nullptr;
+    output = nullptr;
+    length = next;
+    consecutive = 0;
+  }
+
+  template<class Forward> void capture(Forward forward) {
+    cudaGraph_t graph = nullptr;
+    CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
+    forward();
+    CK(cudaStreamEndCapture(STREAM, &graph));
+    cudaError_t made = cudaGraphInstantiate(&exec, graph, 0);
+    CK(cudaGraphDestroy(graph));
+    if (made == cudaErrorMemoryAllocation) {
+      cudaGetLastError();
+      exec = nullptr;
+      return;  // Keep running eagerly for the rest of this length.
+    }
+    CK(made);
+    fprintf(stderr, "cf-plm: replaying ESM-C CUDA graph for %zu residues\n", length - 2);
+  }
+};
+
 // Batch only equal-length sequences. Stream full buckets immediately and
 // keep the original filenames when the tail of each bucket is flushed.
 struct EsmcBatcher {
@@ -197,9 +234,12 @@ struct EsmcBatcher {
   Esmc spec;
   TowerPrecision precision;
   size_t limit;
+  bool graphs;
   std::map<size_t, std::vector<Record>> buckets;
+  EsmcReplay replay;
 
-  void run(const std::vector<Record>& batch, size_t length) const {
+  void run(const std::vector<Record>& batch, size_t length) {
+    if (replay.length != length) replay.reset(length);
     Esmc e = spec;
     const std::string alphabet = "LAGVSERTIDPKQNFYMHWCXBUZO";
     std::vector<int> host;
@@ -215,19 +255,24 @@ struct EsmcBatcher {
     int* chain = scratch<int>("plm.chain", e.rows);
     CK(cudaMemcpyAsync(ids, host.data(), e.rows*sizeof(int), cudaMemcpyHostToDevice, STREAM));
     CK(cudaMemsetAsync(chain, 0, e.rows*sizeof(int), STREAM));
-    esmcTower(e, ids, chain, [&](int layer, const float* state) {
-      if (layer != e.layers) return;
-      const size_t width = e.model, residues = length - 2;
-      if (batch.size() == 1) {
-        writeNpy(batch.front().out, download(state + width, residues*width), {residues, width});
-        return;
-      }
-      auto data = download(state, size_t(e.rows)*width);
-      for (size_t j=0; j<batch.size(); ++j) {
-        auto first = data.begin() + (j*length+1)*width;
-        writeNpy(batch[j].out, std::vector<float>(first, first+residues*width), {residues, width});
-      }
-    }, nullptr, nullptr, nullptr, nullptr, false, precision);
+    auto forward = [&] {
+      esmcTower(e, ids, chain, [&](int layer, const float* state) {
+        if (layer == e.layers) replay.output = state;
+      }, nullptr, nullptr, nullptr, nullptr, false, precision, /*singleChain=*/true);
+    };
+    if (graphs && limit == 1 && ++replay.consecutive == 64) replay.capture(forward);
+    if (replay.exec) CK(cudaGraphLaunch(replay.exec, STREAM));
+    else forward();
+    const size_t width = e.model, residues = length - 2;
+    if (batch.size() == 1) {
+      writeNpy(batch.front().out, download(replay.output + width, residues*width), {residues, width});
+      return;
+    }
+    auto data = download(replay.output, size_t(e.rows)*width);
+    for (size_t j=0; j<batch.size(); ++j) {
+      auto first = data.begin() + (j*length+1)*width;
+      writeNpy(batch[j].out, std::vector<float>(first, first+residues*width), {residues, width});
+    }
   }
 
   void add(std::string seq, const std::string& out) {
@@ -246,6 +291,7 @@ struct EsmcBatcher {
     for (auto& [length, bucket] : buckets)
       if (!bucket.empty()) run(bucket, length);
     buckets.clear();
+    replay.reset();
   }
 };
 
@@ -291,6 +337,7 @@ inline int embeddings(int argc, char** argv) {
   bool mode = false;
   for (int i=1; i<argc; ++i) {
     std::string arg=argv[i];
+    if (arg=="--no-graph" && args.emplace(arg,"1").second) continue;
     if (arg=="--exact" || arg=="--tf32" || arg=="--fast") {
       if (mode) throw std::runtime_error("choose one of --exact, --tf32 or --fast");
       mode = true;
@@ -306,6 +353,8 @@ inline int embeddings(int argc, char** argv) {
       throw std::runtime_error("invalid or repeated option: "+key);
   }
   bool batch=args.count("--inputs");
+  if (args.count("--no-graph") && (!batch || args["--model"].rfind("esmc-",0)!=0))
+    throw std::runtime_error("--no-graph requires ESM-C and --inputs");
   Esmc spec{};
   const Esmc* esmc = nullptr;
   if (args["--model"].rfind("esmc-",0)==0) {
@@ -315,9 +364,10 @@ inline int embeddings(int argc, char** argv) {
   }
   if ((!esmc && args["--model"]!="esm3-small") || (args.count("--bundle") && args.count("--weights-dir")) ||
       args.count("--sequence")+args.count("--input")+batch!=1 || (batch && !args.count("--out")))
-    throw std::runtime_error("--model=esm3-small|esmc-300m|esmc-600m|esmc-6b [--bundle=DIR | --weights-dir=DIR] (--sequence=SEQ | --input=FILE.json | --inputs=FILE.jsonl --out=DIR) [--exact | --tf32 | --fast] [--batch-size=N]");
+    throw std::runtime_error("--model=esm3-small|esmc-300m|esmc-600m|esmc-6b [--bundle=DIR | --weights-dir=DIR] (--sequence=SEQ | --input=FILE.json | --inputs=FILE.jsonl --out=DIR) [--exact | --tf32 | --fast] [--batch-size=N | --no-graph]");
   size_t limit = 1;
   if (args.count("--batch-size")) {
+    if (args.count("--no-graph")) throw std::runtime_error("choose --batch-size or --no-graph");
     if (!esmc || !batch) throw std::runtime_error("--batch-size requires ESM-C and --inputs");
     limit = esmcBatchSize(args.at("--batch-size"));
   }
@@ -339,7 +389,7 @@ inline int embeddings(int argc, char** argv) {
   CB(cublasCreate(&H)); CB(cublasSetStream(H,STREAM));
   if (esmc && precision == TowerPrecision::TF32) CB(cublasSetMathMode(H, CUBLAS_TF32_TENSOR_OP_MATH));
   precision = uploadTower(precision, !esmc);
-  EsmcBatcher queue{spec, precision, limit, {}};
+  EsmcBatcher queue{spec, precision, limit, !args.count("--no-graph"), {}, {}};
   if (batch) {
     if (!std::filesystem::create_directories(out)) throw std::runtime_error("choose a new output directory");
     std::string line;

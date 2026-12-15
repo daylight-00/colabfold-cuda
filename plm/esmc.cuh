@@ -613,10 +613,11 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
 inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::function<void(int, const float*)>& onState,
                       float* shimXn = nullptr, const float* shimScale = nullptr, const float* shimOffset = nullptr,
                       const float* tokenTable = nullptr, bool preNorm = false,
-                      TowerPrecision precision = TowerPrecision::FP32) {
+                      TowerPrecision precision = TowerPrecision::FP32, bool singleChain = false) {
   size_t R = e.rows; int C = e.model;
-  ESMC_ONE_CHAIN = false;
-  if (e.batch == 1) {
+  // Standalone sequences have zero-filled chain IDs. Only inspect unknown layouts on the host.
+  ESMC_ONE_CHAIN = e.batch == 1 && singleChain;
+  if (e.batch == 1 && !singleChain) {
     cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
     if (capturing == cudaStreamCaptureStatusNone && R > 0) {
       std::vector<int> h(R);

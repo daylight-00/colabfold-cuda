@@ -14,8 +14,9 @@ static int run(int argc, char** argv) {
   if (argc>1 && !strncmp(argv[1],"--",2)) return esm3forward::embeddings(argc,argv);
   bool attentions = argc == 7 && !strcmp(argv[1], "esm3-forward") && !strcmp(argv[6], "--attentions");
   bool batching = argc == 7 && !strncmp(argv[1], "esmc-", 5) && !strncmp(argv[6], "--batch-size=", 13);
-  if (argc != 6 && !attentions && !batching) {
-    fprintf(stderr, "usage: cf-plm MODEL BUNDLE fp32|tf32|bf16 SEQUENCES.txt OUTPUT_DIR [--batch-size=N]\n");
+  bool eager = argc == 7 && !strncmp(argv[1], "esmc-", 5) && !strcmp(argv[6], "--no-graph");
+  if (argc != 6 && !attentions && !batching && !eager) {
+    fprintf(stderr, "usage: cf-plm MODEL BUNDLE fp32|tf32|bf16 SEQUENCES.txt OUTPUT_DIR [--batch-size=N | --no-graph]\n");
     return 2;
   }
   const std::string model = argv[1], precision = argv[3];
@@ -78,7 +79,7 @@ static int run(int argc, char** argv) {
       throw std::runtime_error("expected a 64 x 1536 FP32 token_table.f32");
     table = upload(host.data(), host.size());
   }
-  esm3forward::EsmcBatcher queue{e, mode, limit, {}};
+  esm3forward::EsmcBatcher queue{e, mode, limit, !eager, {}, {}};
   for (size_t i = 0; i < records.size(); ++i) {
     const std::string& s = records[i];
     if (esmc) {
@@ -104,7 +105,7 @@ static int run(int argc, char** argv) {
       if (layer == e.layers)
         writeNpy(std::string(argv[5]) + "/" + std::to_string(i) + ".npy",
                  download(state + e.model, s.size()*e.model), {s.size(), (size_t)e.model});
-    }, nullptr, nullptr, nullptr, table, esm3);
+    }, nullptr, nullptr, nullptr, table, esm3, TowerPrecision::FP32, /*singleChain=*/true);
   }
   queue.finish();
   releaseScratch();
