@@ -69,21 +69,38 @@ echo $$ > "$marker"; trap 'rm -f "$marker"' EXIT
 pids=()
 # the featurisers: ONE binary (cpp/featurise/featurise.cpp) linked as each tool's name (-ldl: zstd.h dlopens the
 # decompressor, and before glibc 2.34 - the wheel's manylinux_2_28 - dlopen is libdl's, not libc's), rebuilt when any of its
-# sources changed - g++, the host's only compiler need
-fstamp="$(cat "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp | sha256sum | cut -c1-16)"
-fbin="$here/cpp/featurise/featurise"
-if [ ! -x "$fbin" ] || [ "$(cat "$fbin.stamp" 2>/dev/null)" != "$fstamp" ]; then
-  ( g++ -std=c++17 -O2 -ffp-contract=off -pthread "$here/cpp/featurise/featurise.cpp" -ldl -o "$fbin.building" >> "$log" 2>&1 \
+# sources changed. The host build uses g++ and patch.
+# Keep the public cpp pin intact. Apply the research branch's Chai header change
+# to a private source copy shared by the CLI and the linked standalone object.
+fsrc="$here/cpp/featurise"
+fpatch="$here/af3/chai-source.patch"
+fstamp="$(cat "$fpatch" "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp | sha256sum | cut -c1-16)"
+fbin="$fsrc/featurise"
+sobj="$fsrc/standalone.o"
+build_cli=false
+build_obj=false
+if [ ! -x "$fbin" ] || [ "$(cat "$fbin.stamp" 2>/dev/null)" != "$fstamp" ]; then build_cli=true; fi
+if [ ! -f "$sobj" ] || [ "$(cat "$sobj.stamp" 2>/dev/null)" != "$fstamp" ]; then build_obj=true; fi
+if $build_cli || $build_obj; then
+  overlay=$(mktemp -d) || exit 1
+  trap 'rm -f "$marker"; rm -rf "$overlay"' EXIT
+  mkdir -p "$overlay/featurise" "$overlay/rfd4p/featurise" || exit 1
+  cp "$fsrc"/*.{h,inc,cpp} "$overlay/featurise/" || exit 1
+  cp "$here"/cpp/rfd4p/featurise/*.{h,inc} "$overlay/rfd4p/featurise/" || exit 1
+  cp "$here"/cpp/*.h "$overlay/" || exit 1
+  patch -s -F0 -p1 -d "$overlay" --batch --forward < "$fpatch" || exit 1
+fi
+if $build_cli; then
+  ( g++ -std=c++17 -O2 -ffp-contract=off -pthread "$overlay/featurise/featurise.cpp" -ldl -o "$fbin.building" >> "$log" 2>&1 \
     && mv "$fbin.building" "$fbin" && echo "$fstamp" > "$fbin.stamp" && echo "built the featurisers" >> "$log" \
     || { echo "FAILED the featurisers" >> "$log"; exit 1; } ) &
   pids+=($!)
 fi
 # ...and the same code as an object each port links (cpp/featurise/standalone.cpp: `af3 --job=...` featurises in
 # its own process), by the same g++ with the same flags - so a standalone fold reads the featuriser's own bytes
-sobj="$here/cpp/featurise/standalone.o"
-if [ ! -f "$sobj" ] || [ "$(cat "$sobj.stamp" 2>/dev/null)" != "$fstamp" ]; then
+if $build_obj; then
   rm -f "$sobj.stamp"
-  ( g++ -std=c++17 -O2 -ffp-contract=off -pthread -c "$here/cpp/featurise/standalone.cpp" -o "$sobj.building" >> "$log" 2>&1 \
+  ( g++ -std=c++17 -O2 -ffp-contract=off -pthread -c "$overlay/featurise/standalone.cpp" -o "$sobj.building" >> "$log" 2>&1 \
     && mv "$sobj.building" "$sobj" && echo "$fstamp" > "$sobj.stamp" \
     || { echo "FAILED the standalone object" >> "$log"; echo failed > "$sobj.stamp"; exit 1; } ) &
   pids+=($!)
@@ -158,7 +175,7 @@ for port in "${ports[@]}"; do
   [ "$port" != rfd4p ] || { extra=("$here"/ef2/src/*.cuh "$here"/cpp/rfd4p/src/*.h "$here"/cpp/rfd4p/featurise/*.cpp \
     "$here"/cpp/rfd4p/featurise/*.h "$here"/cpp/rfd4p/featurise/*.inc); \
     link=("$here/cpp/rfd4p/featurise/featurise.o"); linkstamp="$rfbin.stamp"; linkwant="$rfstamp"; }
-  stamp="$arch $rpath_dir ${cupti[*]} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* "${extra[@]}" "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp | sha256sum | cut -c1-16)"
+  stamp="$arch $fstamp $rpath_dir ${cupti[*]} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* "${extra[@]}" "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp | sha256sum | cut -c1-16)"
   if [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
   if [ -z "$nvcc_bin" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
     echo "nvcc not found: install the CUDA toolkit (12.x or 13.x, with cuBLAS) and put its bin/ on PATH" >&2; exit 1; fi

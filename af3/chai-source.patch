@@ -1,0 +1,24 @@
+diff --git a/featurise/chai_pool.h b/featurise/chai_pool.h
+index 83c6bde..9401392 100644
+--- a/featurise/chai_pool.h
++++ b/featurise/chai_pool.h
+@@ -24,2 +24,3 @@
+ #include <set>
++#include <stdexcept>
+ #include <string>
+@@ -156,3 +157,14 @@ inline std::vector<ChaiTableRow> chaiA3mTable(const std::string& a3m, const std:
+   auto recs = chaiFasta(a3m);
+-  for (size_t i = 0; i < recs.size(); ++i) t.push_back({recs[i].second, i == 0 ? "query" : source, ""});
++  // Optional per-hit source for a merged, unpaired A3M. Untagged records keep the file default.
++  const std::string tag = "source_database=";
++  for (size_t i = 0; i < recs.size(); ++i) {
++    const auto& header = recs[i].first;
++    std::string db = i == 0 ? "query" : source;
++    if (i && header.rfind(tag, 0) == 0) {
++      db = header.substr(tag.size(), header.find_first_of(" \t") - tag.size());
++      if (db != "uniref90" && db != "bfd_uniclust" && db != "mgnify" && db != "uniprot")
++        throw std::runtime_error("unknown Chai-1 A3M source_database: " + db);
++    }
++    t.push_back({recs[i].second, db, ""});
++  }
+   return t;
