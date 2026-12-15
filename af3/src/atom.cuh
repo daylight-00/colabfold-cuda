@@ -1662,7 +1662,14 @@ __global__ void gatherEsmRowsK(const float* rows, const int* tokenRow, float* ou
   out[t] = r < 0 ? 0.f : rows[(size_t)r * E + t % E];
 }
 inline float* esmEmbeddings(int tokens, int& E) {
-  esm2::Tower tw = esm2::tower();
+  // The standalone FP32 converter packs QKV. The published INT8 tower has separate projections.
+  const bool dense = M.has("e/" + esm2::blockName(0, "qkv", "weights"));
+  esm2::Tower tw = dense ? esm2::Tower{36, 2560, 40, 10240, 0.88f} : esm2::tower();
+  if (tw.layers != 36 || tw.C != 2560 || tw.ffn != 10240 ||
+      (dense && (lenW("e/esm2/final_norm/scale") != 2560 ||
+                 lenW("e/" + esm2::blockName(35, "qkv", "weights")) != 3ull * 2560 * 2560))) {
+    fprintf(stderr, "Chai-1 requires the ESM2 3B bundle\n"); lfExit(1);
+  }
   E = tw.C;
   const int* ids = M.i("esm.ids"); const int* lens = M.i("esm.chainLengths"); size_t chains = M.len("esm.chainLengths");
   size_t total = 0; for (size_t c = 0; c < chains; ++c) total += lens[c];
@@ -1673,7 +1680,7 @@ inline float* esmEmbeddings(int tokens, int& E) {
     int* d = scratch<int>("esm.ids", L + 2);
     CK(cudaMemcpyAsync(d, ids + at, (L + 2) * 4, cudaMemcpyHostToDevice, STREAM));
     CK(cudaStreamSynchronize(STREAM));
-    esm2::embedChain(tw, d, L, rows + row * E);
+    esm2::embedChain(tw, d, L, rows + row * E, dense);
     row += L; at += L + 2;
   }
   float* out = scratch<float>("esm.emb", (size_t)tokens * E);
