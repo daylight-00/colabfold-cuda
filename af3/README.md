@@ -357,11 +357,17 @@ input directories and use the same number of distinct output prefixes.
 Use one GPU, one seed and one sample. Server, frames and distogram outputs
 are incompatible. Use the existing `--save-embeddings` to also generate structures.
 
-The optional `--pair-precision=fp32` disables the reduced-precision pair state.
-Other fast kernels retain their own precision. The optional Chai-1 ablation
-`--no-esm2` omits the ESM2 contribution even if supplied in the input.
-Both switches require `--embeddings-only`. Tested with local AF3, Boltz-2
-and Chai-1 (without ESM2) bundles on single protein chains.
+The optional `--pair-precision=fp32` disables the reduced-precision pair state. Other fast kernels retain their own precision.
+For Chai-1, `--no-esm2` omits the ESM2 contribution even if supplied in the input.
+Both switches require `--embeddings-only`.
+
+Chai-1 accepts the original INT8 or converted FP32 ESM2 3B tower via `--esm-bundle`.
+For unpaired Chai-1 A3M hits, an optional `>source_database=mgnify hit` header selects `uniref90` (default), `bfd_uniclust`, `mgnify` or `uniprot`.
+Run `bash build.sh featurise` with `patch` installed, then `python3 af3/test_chai_sources.py` to check source handling.
+The build applies the patch to a temporary copy of the pinned cpp sources.
+
+For RoseTTAFold3, `--rf3-bf16-residuals` rounds single-state residuals to BF16 and adds pair features before the recycled projection.
+Use it with `--family=rosettafold3 --embeddings-only --fast --no-fp8` and the default BF16 pair state.
 
 For another local family, run e.g.
 `python af3/test_embeddings.py "$BUNDLE" --family=protenix2 --exact`.

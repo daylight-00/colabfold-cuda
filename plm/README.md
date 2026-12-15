@@ -121,6 +121,8 @@ On supported GPUs, `--fast` decodes projection weights directly to BF16 and uses
 The output stays FP32.
 ESMFold2 and Chai-1 retain their existing integrated weight paths.
 
+Sequential ESM-C captures the tower as a CUDA graph on the 64th consecutive input of equal length. Each replay processes one new sequence. A length change discards the graph. Pass `--no-graph` with a text or JSONL sequence list to run eagerly.
+
 For standalone ESM-C, use `--batch-size=N` to process up to N equal-length sequences per forward pass.
 
 ```sh
@@ -135,6 +137,7 @@ Longer inputs run individually.
 The default is 1. Larger batches can change floating-point rounding, so record the batch size and input order when reproducing results.
 
 Run `python plm/test_embeddings.py esmc-300m ./tower` to compare isolated and multi-record inference across precision modes.
+Run `python plm/test_replay.py esmc-300m ./tower` to compare eager and replayed outputs across length changes.
 
 ### ESM2 checkpoints
 
@@ -144,7 +147,7 @@ For sharded PyTorch checkpoints, pass `pytorch_model.bin.index.json` as the
 input and keep all listed .bin files alongside it. Conversion checks shard
 keys against the index and memory-maps weights on the CPU.
 Use the original 33-token ESM2 vocabulary. Q/K/V weights are packed in FP32.
-The separate Chai-1 integration still consumes its original int8 tower.
+Chai-1 accepts either the original INT8 tower or the converted FP32 ESM2 3B bundle via `--esm-bundle`.
 
 | CLI model | channels | blocks | head width |
 |---|---:|---:|---:|
