@@ -13,7 +13,7 @@ int number(const string& text, int low, int high) {
     return x;
 }
 int run(int argc, char** argv) {
-    fs::path dir, out, e1Dir, esmcDir, ccd;
+    fs::path dir, out, e1Dir, esmcDir, ccd, lapack;
     using Clock=std::chrono::steady_clock;
     auto entered=Clock::now();
     std::cerr << "cf-sf2 | SimpleFold2 with Profluent-E1 and ESM-C | research only\n";
@@ -29,7 +29,8 @@ int run(int argc, char** argv) {
             std::cout << "cf-sf2 --weights-dir=DIR --e1=DIR --esmc=DIR --sequence=SEQ --out=DIR\n"
                          "       or --job=FASTA|JSON|PREPARED_DIR (repeatable, PLMs for native jobs)\n"
                          "       [--steps=200] [--seed=42] [--samples=5] [--tf32 | --bf16 [--fp32-attention]] [--graph] [--trace]\n"
-                         "       [--plm-cache=host|device|none] [--ccd-dir=DIR] [--fast] [--pose-batch=1] [--tune]\n"
+                         "       [--plm-cache=host|device|none] [--ccd-dir=DIR] [--ligand-lapack=/path/to/liblapacke.so]\n"
+                         "       [--fast] [--pose-batch=1] [--tune]\n"
                          "SimpleFold2 protein sequences or prepared jobs, one mmCIF per consecutive seed. Research only.\n";
             return 0;
         }
@@ -42,6 +43,10 @@ int run(int argc, char** argv) {
         else if (a=="--graph") graph=true;
         else if (a=="--fp32-attention") denseAttention=true;
         else if (a.find("--job=")==0) sources.emplace_back(false,a.substr(6));
+        else if (a.find("--ligand-lapack=")==0) {
+            lapack=a.substr(16);
+            check(!lapack.empty(),"Missing --ligand-lapack path");
+        }
         else if (a.find("--ccd-dir=")==0) ccd=a.substr(10);
         else if (a.find("--sequence=")==0) sources.emplace_back(true,a.substr(11));
         else if (a.find("--plm-cache=")==0) cache=a.substr(12);
@@ -61,12 +66,13 @@ int run(int argc, char** argv) {
     check(!trace || poseBatch==1,"--trace requires --pose-batch=1");
     check(cache=="host" || cache=="device" || cache=="none","Invalid --plm-cache");
     std::set<string> names;
+    LigandSolver solver(lapack);
     bool native=false;
     vector<double> parse;
     for (auto& [literal,src]:sources) {
         auto tick=Clock::now();
         check(!src.empty(),"Empty input");
-        jobs.push_back(literal?Query::sequence(src):Query::fromJob(src,ccd));
+        jobs.push_back(literal?Query::sequence(src):Query::fromJob(src,ccd,solver));
         auto& q=jobs.back();
         parse.push_back(std::chrono::duration<double>(Clock::now()-tick).count());
         check(!q.name.empty() && q.name!="." && q.name!=".." && fs::path(q.name).filename()==q.name &&
@@ -119,7 +125,11 @@ int run(int argc, char** argv) {
         std::unique_ptr<Job> job;
         std::unique_ptr<VelocityGraph> replay;
         if (!query.ligands.empty())
-            std::cerr << "cf-sf2: experimental native ligand geometry and spectral features differ from Apple preparation.\n";
+            std::cerr << "cf-sf2: experimental ligand input ("
+                      << (solver.solve?"LAPACKE_ssygvd":"Jacobi")
+                      << "). Atom order, geometry and spectral features may differ from Apple.\n";
+        if (solver.solve && !query.ligands.empty())
+            std::cerr << "cf-sf2: LAPACK preserves input atom order. Use Apple-matched order for comparisons.\n";
         double prep=0;
         if (path.empty()) {
             auto data=input->make(query,tmpl);

@@ -136,7 +136,7 @@ The E1 mix includes the input embedding and ends with the last normalized output
 - The native regression ran with empty executable and Python search paths in the child process. On Apple's 76-residue ubiquitin, the 155M checkpoint with FP32 structure arithmetic, seed 42 and 200 steps gave relative L2 errors of 0.01145 for E1 and 0.00646 for ESM-C against the Apple-prepared mixtures. The atom and token indices matched. The maximum absolute difference in non-PLM input features was below 0.000001. After fitting all 601 heavy atoms, the RMSD against the same CUDA sampler with Apple-prepared inputs was 0.021 Å. This comparison isolates input preparation.
 - An intervening prepared job followed by the same native sequence in FASTA gave a byte-identical mmCIF. The Apple GCN4 homodimer JSON and colon-separated FASTA gave five identical pairs of mmCIFs using BF16, CUDA Graph, fast projections and pose batch five at 100 steps. The eight-step prepared-input gate against Apple passed for two seeds with BF16 replay checks.
 - The 410M, 850M and 3B checkpoints each produced a finite 601-atom mmCIF directly from the ubiquitin sequence at 100 steps in BF16. These are smoke tests. The device-resident PLM cache requires a larger GPU and has not been validated.
-- **Ligands remain experimental.** A local ATP component and the Apple CDK2 SMILES example produced parseable files. In the CDK2 case, both paths contained 2,397 protein atoms and 13 ligand atoms. The 155M 200-step run at seed 42 gave a protein RMSD of 0.065 Å and a ligand RMSD of 1.17 Å after fitting the protein and using one chirality-preserving SMILES graph match. Canonicalizing that SMILES before native input changed the ligand difference to 0.48 Å. Neither measures agreement with an experimental structure. Native geometry, atom order and the eigenbasis can all change the result. Use Apple preparation for reference-sensitive ligand comparisons.
+- **Ligands remain experimental.** A local ATP component and the Apple CDK2 SMILES example produced parseable files. See [ligand input parity](#ligand-input-parity) for the symmetry correction and input comparisons.
 - The final 155M regression on one device took 10.72 s for the first native job and 1.71 s for a repeated native job, including 10.18 s and 1.21 s of input processing respectively. The complete process with an additional prepared reference job took 13.22 s before teardown. A separate run on the second GPU during concurrent testing had a 41 s repeat. These isolated observations reflect host staging and system load. They cannot establish a steady-state rate or a speedup over EF2. No confidence or external scoring was run.
 
 For a regression check, use the 155M checkpoint and the Apple checkout described in the [user guide](../sf2/README.md). The first command prepares the reference only. The second uses NumPy and safetensors for comparison and invokes the standalone binary directly.
@@ -146,4 +146,27 @@ python sf2/prepare.py "$APPLE/examples/monomer_ubiquitin.json" --weights-dir "$S
   --esmc "$ESMC" --e1 "$E1" --out work/native-reference --msa-mode single --stream-esmc
 python sf2/check_native.py --weights-dir "$SF2" --esmc "$ESMC" --e1 "$E1" \
   --example "$APPLE/examples/monomer_ubiquitin.json" --prepared work/native-reference/ubiquitin
+```
+
+### Ligand input parity
+
+The Apple CDK2 SMILES example was run with the same 155M CUDA sampler, FP32 structure arithmetic, 200 steps and paired seeds 42–46 on an RTX 4070 Ti. The reference used Apple-prepared features. These measurements isolate input preparation and do not assess accuracy against experimental coordinates or parity with Apple's full sampler.
+
+We fitted the 2,397 protein heavy atoms and measured the 13 ligand atoms without refitting them. The previously reported 1.170 Å for seed 42 used the first graph match, which can exchange equivalent fluorine atoms. Taking the minimum over all 12 stereochemistry-preserving mappings gives 0.448 Å for those same coordinates. All entries below use this symmetry correction.
+
+| Input atom order | Eigensolver | Seed 42 RMSD (Å) | Median RMSD (Å), five seeds |
+| --- | --- | ---: | ---: |
+| Original SMILES | Jacobi | 0.448 | 1.135 |
+| Apple order | Jacobi | 0.483 | 1.060 |
+| Original SMILES | FP32 LAPACK | 0.533 | 1.261 |
+| Apple order | FP32 LAPACK | 0.309 | 0.309 |
+
+Replacing one group of Apple features at a time with its native Jacobi-path counterpart at matched atom order gave median RMSDs of 0.029 Å for the PLM mixtures, 0.308 Å for the ligand reference conformer and 1.040 Å for the ligand spectral features. These effects are not additive. The generalized graph Laplacian admits sign changes and rotations within repeated eigenspaces. Both alter the features seen by the sampler. At matched order, OpenBLAS 0.3.34 with LP64 `LAPACKE_ssygvd` reproduced the reference spectral features to a maximum absolute error of 2.4 × 10⁻⁷. The reference conformer still differs.
+
+For this example, RDKit canonical isomeric SMILES reproduced the Apple order. The native predictor does not canonicalize SMILES. The following check uses RDKit, Biotite, NumPy and safetensors with the [prepared CDK2 reference](../sf2/README.md#prepared-inputs-and-reference-checks). Set `LAPACKE` to the absolute path of a trusted LP64 library. The check reports both mapping metrics and requires the matched spectral error to be below 0.0001. This single complex does not establish a general improvement for other ligands.
+
+```bash
+python sf2/check_ligand.py --weights-dir "$SF2" --esmc "$ESMC" --e1 "$E1" \
+  --example "$APPLE/examples/protein_smiles_ligand.json" \
+  --prepared work/inputs/cdk2_smiles_ligand --lapack "$LAPACKE"
 ```

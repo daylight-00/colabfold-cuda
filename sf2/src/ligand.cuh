@@ -3,8 +3,46 @@
 #pragma once
 #include "../../cpp/featurise/chem.h"
 #include <numeric>
+#include <dlfcn.h>
 
 namespace sf2 {
+// Optional LP64 LAPACKE driver matching the generalized FP32 solve used
+// by scipy.linalg.eigh. Never look for shared libraries in a query or bundle.
+struct LigandSolver {
+    using Ssygvd=int(*)(int,int,char,char,int,float*,int,float*,int,float*);
+    std::shared_ptr<void> handle;
+    Ssygvd solve=nullptr;
+
+    explicit LigandSolver(const fs::path& library) {
+        if (library.empty()) return;
+        check(library.is_absolute(),"--ligand-lapack needs an absolute library path");
+        void* lib=dlopen(library.c_str(),RTLD_NOW|RTLD_LOCAL);
+        if (!lib) throw std::runtime_error(string("Cannot load ligand LAPACKE: ")+dlerror());
+        handle.reset(lib,[](void* p){dlclose(p);});
+        auto config=reinterpret_cast<const char*(*)()>(dlsym(lib,"openblas_get_config"));
+        if (config) check(string(config()).find("USE64BITINT")==string::npos,
+                          "Expected LP64 OpenBLAS, got ILP64");
+        solve=reinterpret_cast<Ssygvd>(dlsym(lib,"LAPACKE_ssygvd"));
+        check(solve,"Missing LAPACKE_ssygvd in "+library.string());
+    }
+
+    vector<double> modes(const vector<double>& laplacian,int n) const {
+        // The input is symmetric. On exit each column of L holds one mode.
+        vector<float> L(laplacian.begin(),laplacian.end()),D(n*n),w(n);
+        for (int i=0;i<n;++i) D[i*(n+1)]=L[i*(n+1)]+0.01f;
+        constexpr int columnMajor=102;
+        int info=solve(columnMajor,1,'V','L',n,L.data(),n,D.data(),n,w.data());
+        check(info==0,"LAPACKE_ssygvd failed (info="+std::to_string(info)+")");
+        vector<double> out(n*(n-1));
+        for (int i=0;i<n;++i) for (int j=1;j<n;++j) {
+            float value=sqrtf(float(n))*L[j*n+i];
+            check(std::isfinite(value),"Nonfinite ligand spectral feature");
+            out[i*(n-1)+j-1]=value;
+        }
+        return out;
+    }
+};
+
 struct Ligand {
     string id;
     lf::Component mol;
@@ -62,7 +100,7 @@ struct Ligand {
     // Solve L v = lambda D v via symmetric Jacobi on D^(-1/2) L D^(-1/2).
     // As in the reference, the constant mode is omitted. Signs and bases of
     // repeated eigenvalues may differ across eigensolvers.
-    void prepare() {
+    void prepare(const LigandSolver& solver) {
         int n=mol.atoms.size();
         check(n>0 && n<=257,"Expected 1 to 257 ligand heavy atoms");
         std::set<string> names;
@@ -86,6 +124,20 @@ struct Ligand {
             a[i*n+i]=d;
             scale[i]=1/std::sqrt(d+0.01);
             v[i*n+i]=1;
+        }
+        if (solver.solve) {
+            // Count connectivity on the graph, not by thresholding an FP32 eigenvalue.
+            vector<int> stack{0};
+            vector<bool> seen(n);
+            seen[0]=true;
+            for (size_t i=0;i<stack.size();++i) for (int j=0;j<n;++j)
+                if (!seen[j] && a[stack[i]*n+j]<0) {
+                    stack.push_back(j);
+                    seen[j]=true;
+                }
+            check(int(stack.size())==n,"Disconnected ligand");
+            modes=solver.modes(a,n);
+            return;
         }
         for (int i=0;i<n*n;++i) a[i]*=scale[i/n]*scale[i%n];
         for (int sweep=0;;++sweep) {

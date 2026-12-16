@@ -21,7 +21,7 @@ struct Query {
     fs::path prepared;
     int tokens=0;
     vector<Ligand> ligands;
-    void addLigand(Ligand lig) {
+    void addLigand(Ligand lig,const LigandSolver& solver) {
         check(!chains.empty(),"Specify proteins before ligands");
         check(!lig.id.empty() && lig.id.size()<=4 &&
               lig.id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")==string::npos,
@@ -31,7 +31,7 @@ struct Query {
             check(other.id!=lig.id,"Duplicate chain ID");
             check(other.mol.code!=lig.mol.code,"Repeated ligand component not supported");
         }
-        lig.prepare();
+        lig.prepare(solver);
         tokens+=lig.mol.atoms.size();
         check(tokens<=8192,"Too many tokens");
         ligands.push_back(std::move(lig));
@@ -66,7 +66,7 @@ struct Query {
         q.addSequence(s);
         return q;
     }
-    static Query fromJob(fs::path p,const fs::path& ccd) {
+    static Query fromJob(fs::path p,const fs::path& ccd,const LigandSolver& solver) {
         if (p.filename().empty()) p=p.parent_path();
         if (fs::is_directory(p)) return {p.filename().string(),{},p};
         Query q{p.stem().string()};
@@ -113,10 +113,10 @@ struct Query {
             if (kind=="ligand") {
                 auto& id=ids.isArray() && ids.a.size()==1 ? ids.a[0].s : ids.s;
                 if (auto smi=chain.get("smiles"))
-                    q.addLigand(Ligand::smiles(id,smi->s,q.ligands.size()+1));
+                    q.addLigand(Ligand::smiles(id,smi->s,q.ligands.size()+1),solver);
                 else {
                     auto& code=field(chain,"ccd_codes");
-                    q.addLigand(Ligand::ccd(id,code.isArray() && code.a.size()==1?code.a[0].s:code.s,ccd));
+                    q.addLigand(Ligand::ccd(id,code.isArray() && code.a.size()==1?code.a[0].s:code.s,ccd),solver);
                 }
                 continue;
             }
