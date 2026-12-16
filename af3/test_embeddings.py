@@ -27,7 +27,9 @@ def main():
         base = [root / "cf-af3", "features", f"--weights={args.bundle.resolve()}",
                 family, "--exact" if args.exact else "--fast", "--no-fp8", "--recycles=1", "--steps=2", "--seed=1"]
         for name, flag in [("full", "--save-embeddings"), ("only", "--embeddings-only")]:
-            subprocess.run([*base, flag, f"--out={name}.pdb"], cwd=work, check=True)
+            run = subprocess.run([*base, flag, f"--out={name}.pdb"], cwd=work, stdout=subprocess.PIPE, check=True)
+            if name == "only":
+                used_bf16 = b"the pair in bf16" in run.stdout
         for kind in ("pair", "single"):
             suffix = f"_{kind}_embeddings.npy"
             if not filecmp.cmp(work / ("full" + suffix), work / ("only" + suffix), shallow=False):
@@ -36,6 +38,17 @@ def main():
             "only_pair_embeddings.npy", "only_single_embeddings.npy"
         ]:
             raise AssertionError("unexpected side effects")
+        pair = subprocess.run([*base, "--embeddings-only", "--pair-precision=fp32", "--out=fp32"],
+                              cwd=work, capture_output=True, check=True)
+        assert b"the pair in fp32" in pair.stdout and b"the pair in bf16" not in pair.stdout
+        for kind in ("pair", "single"):
+            suffix = f"_{kind}_embeddings.npy"
+            original, selected = work / ("only" + suffix), work / ("fp32" + suffix)
+            assert original.stat().st_size == selected.stat().st_size
+            if args.exact:
+                assert filecmp.cmp(original, selected, shallow=False)
+            elif used_bf16 and kind == "pair":
+                assert not filecmp.cmp(original, selected, shallow=False), "pair stayed at BF16"
         presets = ("--defaults", "--af3-defaults") if args.family == "af3" else ()
         for preset in presets:
             cmd = [*base, "--embeddings-only", preset, f"--out={preset[2:]}.pdb"]
@@ -47,7 +60,7 @@ def main():
                 suffix = f"_{kind}_embeddings.npy"
                 if not filecmp.cmp(work / ("only" + suffix), work / (preset[2:] + suffix), shallow=False):
                     raise AssertionError((preset, kind))
-        for flags in [["--embeddings-only", "--samples=2"],
+        for flags in [["--pair-precision=fp32"], ["--embeddings-only", "--samples=2"],
                       ["--embeddings-only", "--save-distogram"]]:
             result = subprocess.run([*base, *flags, "--out=invalid.pdb"], cwd=work, capture_output=True)
             if not result.returncode or b"--embeddings-only" not in result.stderr:

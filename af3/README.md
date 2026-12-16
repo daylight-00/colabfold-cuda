@@ -166,6 +166,7 @@ than fetched. Folds are byte-identical either way.
 | `--frames=<dir>` | | write every intermediate result as it lands (see [Output](#output)) |
 | `--save-plm-embeddings` | | save [per-residue ESM2 states for Chai-1](../plm/README.md#during-folding) for a single local job |
 | `--save-embeddings`, `--save-distogram` | | write what AlphaFold 3's flags of the same names write (see [Output](#output)) |
+| `--pair-precision=fp32` | | keep the trunk pair and recycled pair in FP32 with `--embeddings-only`. This doubles storage for these buffers relative to BF16. Fast mode and FP8 settings still apply. Pair-dependent kernels can change. |
 | `--embeddings-only` | | write the same trunk arrays as `--save-embeddings` and skip diffusion and confidence scoring (one GPU, seed and sample, without server, frames or distogram output) |
 | `--exact` | | float32 throughout; slower. The default fast path stores in f16/bf16 on the tensor cores and accumulates in float32 |
 | `--no-fp8` | | on a card with FP8 (compute capability 8.9 and up: L4, RTX, Blackwell; not Hopper, where the FP8 forms measured slower and are off), skip the FP8 matrix products, an approximation, and fold as an A100 does. Elsewhere it changes nothing |

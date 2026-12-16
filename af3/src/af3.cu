@@ -137,7 +137,7 @@ static int foldMain(int argc, char** argv) {
   DiffusionOptions diffusion;     // --schedule=geometric, --update=exponential, --no-churn (sampler.cuh)
   // --af3-defaults: AlphaFold 3's own run_alphafold.py settings - 10 recycles (11 trunk passes) and
   // 5 diffusion samples - where the command does not set them; the plain defaults are the page's
-  bool embeddingsOnly = false;
+  bool embeddingsOnly = false, pairFp32 = false;
   bool af3Defaults = false, modelDefaults = false, saveEmbeddings = false, saveDistogram = false;
   uint64_t seed = 42; std::string out = "fold.pdb", bundleDir, family, seedsArg, framesDir, esmBundle;
   bool savePlm = false;
@@ -169,6 +169,7 @@ static int foldMain(int argc, char** argv) {
     else if (int r = diffusionFlag(argv[i], diffusion)) { if (r < 0) return 1; }                 // --schedule=, --update=, --no-churn (sampler.cuh)
     else if (!strncmp(argv[i], "--sigma-max=", 12)) SAMPLER_SIGMA_MAX = atof(argv[i] + 12);   // where diffusion starts
     else if (!strncmp(argv[i], "--frames=", 9)) framesDir = argv[i] + 9;   // each step's prediction, streamed (FrameStreamer)
+    else if (!strcmp(argv[i], "--pair-precision=fp32")) pairFp32 = true;
     else if (!strcmp(argv[i], "--embeddings-only")) embeddingsOnly = saveEmbeddings = true;
     else if (!strcmp(argv[i], "--save-embeddings")) saveEmbeddings = true;
     else if (!strcmp(argv[i], "--save-distogram")) saveDistogram = true;
@@ -185,6 +186,9 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;
     else if (!strcmp(argv[i], "--detach-output")) {}                              // (read below)
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }     // (as af2 and ef2 refuse one)
+  }
+  if (pairFp32 && !embeddingsOnly) {
+    fprintf(stderr, "--pair-precision=fp32 requires --embeddings-only\n"); return 1;
   }
   if (embeddingsOnly && (!framesDir.empty() || !serveDir.empty() || saveDistogram)) {
     fprintf(stderr, "--embeddings-only requires no frames, no server and no distogram\n"); return 1;
@@ -500,7 +504,8 @@ static int foldMain(int argc, char** argv) {
     return 1;
   }
   if (mg::WORLD > 1 && sh::ON) SHORT_PAIR_SHARE = mg::WORLD;      // (a rank holds its rows of the pair from here)
-  t = makeTrunk(nullptr, msaCap, fast, tfDev);
+  const bool allowPair16 = fast && !pairFp32;
+  t = makeTrunk(nullptr, msaCap, allowPair16, tfDev);
   // (each pass's MSA rows are drawn from a seed's stream: the fold below runs a trunk a seed where they are - seedGroups)
   t.drawSeed = seedList[0];
   // (its atom encoder's scratch given back at once where the pair is large - nothing reads it once target_feat is
@@ -539,7 +544,8 @@ static int foldMain(int argc, char** argv) {
   const double mcOdds = M.meta("trunk.dialect.recycleMcDropoutOdds", 0);
   const bool mcPossible = t.mcThreshold > 0 && mcOdds > 0;
   // the fold's pair in bf16 where every stack takes it (pair16Eligible)
-  const bool want16 = fast && pair16Eligible(t);
+  const bool want16 = allowPair16 && pair16Eligible(t);
+  if (pairFp32) printf("trunk: the pair in fp32\n");
   if (want16) printf("trunk: the pair in bf16\n");
   // 🔴 A TRUNK A SEED, WHERE THE TRUNK DEPENDS ON THE SEED. AlphaFold 3 runs its whole model once a seed, so every
   // seed's trunk draws its own MSA rows each pass (shared/af3/msa-draw.js); one trunk for every seed was the first
