@@ -12,6 +12,8 @@ Changes in this derivative
 - Implemented the structure network, local attention and sampler in CUDA.
 - Added optional TF32, mixed BF16 projections and attention, CUDA Graph replay
   and a shared MSA context across independent pose draws.
+- Added pose batching, cached conditioning, fused BF16 operations and optional
+  cuBLASLt algorithm selection.
 - Added support for multiple prepared jobs and omitted confidence scoring.
 
 The sampler follows the Apple implementation derived from Protenix.

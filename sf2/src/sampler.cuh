@@ -10,7 +10,8 @@ namespace sf2 {
 __global__ void gaussianK(float* x, int n, uint64_t seed, uint64_t offset) {
     int i=blockIdx.x*256+threadIdx.x, stride=gridDim.x*256;
     curandStatePhilox4_32_10_t rng;
-    curand_init(seed,i,offset,&rng);
+    x+=blockIdx.y*n;
+    curand_init(seed+blockIdx.y,i,offset,&rng);
     while (i<n) {
         float4 g=curand_normal4(&rng);
         x[i]=g.x;
@@ -25,6 +26,7 @@ __global__ void scaleK(float* x, int n, float scale) {
     if (i<n) x[i]*=scale;
 }
 __global__ void centerK(float* x, int n, float scale) {
+    x+=blockIdx.y*n*3;
     int axis=blockIdx.x, j=threadIdx.x;
     float s=0;
     for (int i=j; i<n; i+=256) s+=x[3*i+axis];
@@ -66,9 +68,9 @@ struct VelocityGraph {
     ~VelocityGraph() { if (exec) cudaGraphExecDestroy(exec); }
 
     void capture(Job& job) {
-        y=Matrix(job.n,3);
-        self=Matrix(job.n,3);
-        out=Matrix(job.n,3);
+        y=Matrix(job.n*job.batch,3);
+        self=Matrix(job.n*job.batch,3);
+        out=Matrix(job.n*job.batch,3);
         clock=Matrix(1,1);
         cudaGraph_t graph=nullptr;
         auto stream=cudaStreamPerThread;
@@ -102,21 +104,28 @@ Matrix sample(Job& job, int steps, uint64_t seed, const fs::path& trace, Velocit
         double hi=std::pow(160.,1./7), lo=std::pow(.0004,1./7);
         return i==steps ? 0.f : float(std::pow(hi+(double(i)/steps)*(lo-hi),7));
     };
-    int n=job.n, size=n*3;
+    auto churn=[&](int i){ return sigma(i)*(sigma(i+1)>1.f/16 ? 1.8f : 1.f); };
+    if (job.net.fast && !job.cache.current.p() && steps<=256) {
+        vector<float> times(steps);
+        for (int i=0; i<steps; ++i) times[i]=1.f/(1.f+churn(i));
+        job.prepareConditions(times);
+    }
+    int n=job.n*job.batch, size=n*3, perPose=job.n*3;
     Matrix x(n,3), noise(n,3), self;
     cudaDeviceProp props;
     gpu(cudaGetDeviceProperties(&props,0));
-    int grid=std::min(blocks(size),props.multiProcessorCount*(props.maxThreadsPerMultiProcessor/256));
-    uint64_t skip=4*((size-1)/(grid*256*4)+1);
-    gaussianK<<<grid,256>>>(x.p(),size,seed,0);
+    int grid=std::min(blocks(perPose),props.multiProcessorCount*(props.maxThreadsPerMultiProcessor/256));
+    uint64_t skip=4*((perPose-1)/(grid*256*4)+1);
+    gaussianK<<<dim3(grid,job.batch),256>>>(x.p(),perPose,seed,0);
     scaleK<<<blocks(size),256>>>(x.p(),size,sigma(0));
     for (int i=0; i<steps; ++i) {
         float last=sigma(i), next=sigma(i+1);
-        float hat=last*(next>1.f/16 ? 1.8f : 1.f);
+        float hat=churn(i);
+        if (job.cache.current.p()) job.cache.select(i);
         float scale=1.003f*std::sqrt(std::max(0.f,hat*hat-last*last));
         float t=1.f/(1.f+hat);
-        centerK<<<3,256>>>(x.p(),n,1);
-        gaussianK<<<grid,256>>>(noise.p(),size,seed,skip*(i+1));
+        centerK<<<dim3(3,job.batch),256>>>(x.p(),job.n,1);
+        gaussianK<<<dim3(grid,job.batch),256>>>(noise.p(),perPose,seed,skip*(i+1));
         Matrix y(n,3);
         noiseK<<<blocks(size),256>>>(x.p(),y.p(),noise.p(),size,scale,t);
         auto v=(replay && i) ? replay->run(job,y,t,self) : job.velocity(y,t,self);
@@ -125,11 +134,11 @@ Matrix sample(Job& job, int steps, uint64_t seed, const fs::path& trace, Velocit
             dump(trace/"velocity.f32",v);
         }
         updateK<<<blocks(size),256>>>(x.p(),y.p(),v.p(),size,t,hat,1.5f*(next-hat));
-        centerK<<<3,256>>>(y.p(),n,1);
+        centerK<<<dim3(3,job.batch),256>>>(y.p(),job.n,1);
         self=y;
         gpu(cudaGetLastError());
     }
-    centerK<<<3,256>>>(x.p(),n,16);
+    centerK<<<dim3(3,job.batch),256>>>(x.p(),job.n,16);
     return x;
 }
 }  // namespace sf2

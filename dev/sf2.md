@@ -70,3 +70,33 @@ The panel used 12 query-only protein–ligand inputs with 175–558 tokens. Each
 Graph replay at 100 steps reproduced all five eager mmCIFs byte for byte on every input in both models with BF16 attention. The median paired speedup from replay alone was 1.15× for 155M and 1.04× for 3B. The 3B modes ran in a fixed order, so small differences may include clock drift. Holding precision fixed isolates launch overhead. Changing arithmetic or the sampling budget can change individual poses and downstream rankings.
 
 The 155M comparison against FP32 at 200 steps gives 5.79× for mixed BF16 and graph replay at 100 steps. That ratio combines two changes. At 100 steps alone the same optimization gives 2.92×. These numbers apply to the resident CUDA port on this panel.
+
+## Pose batching and fused BF16 projections
+
+The throughput configuration adds `--fast --pose-batch=5` to `--bf16 --graph`. The optimization changes the shapes of the matrix products. The checkpoint, precision policy, sampling schedule and five noise seeds stay fixed.
+
+- The sampler flattens pose and residue or atom dimensions for projections. Attention, centering, positional indices, pooling and Philox draws remain independent for each pose. A short final group reuses a prefix of the features and gets its own graph.
+- Time and length determine the AdaLN projections. For schedules of at most 256 steps the job computes them for all times once and selects a row before each graph replay. The cache is local to the feature file.
+- The gate and value weights share a BF16 matrix. LayerNorm writes packed operands for QKV and SwiGLU. The attention residual and bias feed the second normalization directly. SiLU and multiplication run in FP32 before the output is packed for the down projection.
+- The optional cuBLASLt search tests up to six algorithms against the existing GEMM on each new shape with at least 32 rows. Search runs outside graph capture. The process retains the selected plans and a 16 MiB workspace. Algorithm choice can vary between runs.
+
+### Paired 3B comparison
+
+Seven RTX 4090 GPUs at 300 W ran the same 12 query-only complexes, 175–558 tokens. Each input stayed on the same GPU across configurations. Each process loaded the checkpoint before timing and measured each job twice consecutively, including the first use of each shape. The job timer includes feature loading, encoding, cache setup, capture, sampling and mmCIF output. It excludes PLMs, confidence and scoring. Each job generated five poses at 100 steps, seeds 42–46. Times are medians of per-input means. Speedups are medians of per-input ratios to the new run of the original BF16 graph path. The order of the original and five-pose paths varied by GPU. The tuned run followed the other measurements.
+
+| Additions to BF16 + graph | Seconds per five poses | Speedup | CORE-5N MAE | Spearman ρ | Median ligand RMSD (Å) | Successful poses |
+|---|---:|---:|---:|---:|---:|---:|
+| None | 9.833 | 1.00× | 0 | 1.000 | 0 | 42/60 |
+| Fast, one pose at a time | 8.881 | 1.13× | 0.0148 | 0.937 | 0.085 | 42/60 |
+| Fast, five poses together | 7.651 | 1.29× | 0.0084 | 0.979 | 0.090 | 42/60 |
+| Fast, five poses together, tuned | 7.942 | 1.25× | 0.0202 | 0.944 | 0.105 | 43/60 |
+
+CORE-5N was computed separately on the five outputs. Score errors and rank correlations use the 12 ensembles. Ligand RMSD compares the 60 matched seeds to the original BF16 graph path in the output frame, without alignment or symmetry correction. Pose success requires PoseBusters validity, reference ligand RMSD below 2 Å and lDDT-PLI above 0.8. All four settings had at least one successful pose on nine complexes and the same three highest-scoring complexes.
+
+With five poses together and tuning off, paired speedups ranged from 1.12× to 1.60×. The largest absolute score change was 0.0333 on 7mdp. The two repeats within each configuration reproduced every mmCIF byte for byte. None of the 60 fast five-pose outputs was identical to its original BF16 counterpart. This small panel does not establish ranking equivalence on a new screen. Even on the second run alone, the tuned median was 7.850 s versus 7.638 s without tuning.
+
+### Regression checks
+
+- Built for sm_75 and sm_89 and ran on sm_89. The dense attention comparison passed 48 cases across batch widths 1 and 5, both window types and 12 lengths. Maximum relative L2 error was 0.000830 or less.
+- On 155M, the five-seed, eight-step FP32 reference and BF16 replay checks passed on CDK2 and ubiquitin. For these inputs and the shared duplicate-row alignment, FP32 graph batches of 2 and 5 differed from the original per-seed coordinates by at most 0.000644 Å overall RMSD. Width 2 exercised a final group of one pose.
+- The duplicate-row alignment at seed 46 exceeded the strict first-velocity maximum error limit of 0.0002 against Apple SDPA (0.000284) and FlexAttention (0.000403). The previous build at `f8467517` reproduced the SDPA discrepancy. All 15 serial FP32 input traces, first velocities and final coordinate files were byte-identical across the two builds. The tolerance is unchanged.

@@ -3,6 +3,7 @@
 #pragma once
 #include "io.cuh"
 #include "attention.cuh"
+#include "tune.cuh"
 
 namespace sf2 {
 __device__ float warpSum(float v) {
@@ -19,11 +20,22 @@ __device__ float blockSum(float v) {
     return warpSum(i%32<8 ? s[i%32] : 0.f);
 }
 __global__ void normK(const float* x, float* y, int d, float eps,
-                      const float* weight, const float* bias, const float* mod) {
+                      const float* weight, const float* bias, const float* mod,
+                      __nv_bfloat16* packed=nullptr, float* residual=nullptr,
+                      const float* delta=nullptr, const float* gate=nullptr, const float* projBias=nullptr) {
     int r=blockIdx.x;
-    x+=r*d; y+=r*d;
+    x+=r*d;
     float s=0;
-    for (int j=threadIdx.x; j<d; j+=256) s+=x[j];
+    for (int j=threadIdx.x; j<d; j+=256) {
+        float v=x[j];
+        if (delta) {
+            float u=delta[r*d+j];
+            if (projBias) u+=projBias[j];
+            v+=u*(gate ? gate[j] : 1.f);
+            residual[r*d+j]=v;
+        }
+        s+=v;
+    }
     float mean=blockSum(s)/d;
     s=0;
     for (int j=threadIdx.x; j<d; j+=256) {
@@ -35,12 +47,17 @@ __global__ void normK(const float* x, float* y, int d, float eps,
         float v=(x[j]-mean)*inv;
         if (weight) v=v*weight[j]+bias[j];
         if (mod) v=v*(1.f+mod[d+j])+mod[j];
-        y[j]=v;
+        if (packed) packed[r*d+j]=__float2bfloat16_rn(v);
+        else y[r*d+j]=v;
     }
 }
-__global__ void addK(float* x, const float* y, const float* gate, int count, int width) {
+__global__ void addK(float* x, const float* y, const float* gate, int count, int width, const float* bias=nullptr) {
     int i=blockIdx.x*256+threadIdx.x;
-    if (i<count) x[i]+=y[i]*(gate ? gate[i%width] : 1.f);
+    if (i<count) {
+        float v=y[i];
+        if (bias) v+=bias[i%width];
+        x[i]+=v*(gate ? gate[i%width] : 1.f);
+    }
 }
 void add(Matrix& x, const Matrix& y, const float* gate=nullptr) {
     y.shape(x.rows, x.cols);
@@ -76,6 +93,8 @@ __global__ void rotateK(float* qkv, const float* rope, const float* qw, const fl
 // One CTA per query/head. Keep just its valid scores, never a square atom mask.
 // Atom query blocks of 32 see a 128-key window clipped at either end.
 __global__ void attentionK(const float* qkv, float* out, int n, int d, bool local) {
+    qkv+=size_t(blockIdx.z)*n*3*d;
+    out+=size_t(blockIdx.z)*n*d;
     extern __shared__ float prob[];
     __shared__ float maxima[8];
     int i=threadIdx.x, lane=i%32, warp=i/32, r=blockIdx.x, h=blockIdx.y*64;
@@ -120,17 +139,47 @@ __global__ void packK(__nv_bfloat16* dst, const float* src, int n, int d, int pi
 struct Packed {
     int pitch;
     std::shared_ptr<__nv_bfloat16> data;
-    explicit Packed(const Matrix& m) : pitch((m.cols+7)/8*8) {
-        check(int64_t(m.rows)*pitch<=INT_MAX-256,"Oversized BF16 matrix");
-        int n=m.rows*pitch;
+    Packed(int rows, int cols) : pitch((cols+7)/8*8) {
+        check(int64_t(rows)*pitch<=INT_MAX-256,"Oversized BF16 matrix");
+        int n=rows*pitch;
         __nv_bfloat16* p;
         gpu(cudaMallocAsync(&p,n*sizeof(*p),cudaStreamPerThread));
         data.reset(p,[](__nv_bfloat16* q){ cudaFreeAsync(q,cudaStreamPerThread); });
-        packK<<<blocks(n),256>>>(p,m.p(),n,m.cols,pitch);
+    }
+    explicit Packed(const Matrix& m) : Packed(m.rows,m.cols) {
+        int n=m.rows*pitch;
+        packK<<<blocks(n),256>>>(data.get(),m.p(),n,m.cols,pitch);
+    }
+};
+
+// Gate and value are adjacent halves of each row. Round once at the
+// input to w2, after the FP32 SiLU and multiply.
+__global__ void swiPackK(__nv_bfloat16* dst, const float* pair, int n, int h,
+                         const float* b1, const float* b3) {
+    int i=blockIdx.x*256+threadIdx.x;
+    if (i>=n) return;
+    int j=i%h, k=2*i-j;
+    float a=pair[k], b=pair[k+h];
+    if (b1) a+=b1[j];
+    if (b3) b+=b3[j];
+    dst[i]=__float2bfloat16_rn(a/(1.f+expf(-a))*b);
+}
+
+// A step selects one row before graph replay. All poses use the same time
+// and length. Captured kernels only reference the fixed current row.
+struct Conditions {
+    Matrix all, current;
+    std::map<string,int> offsets;
+    const float* at(const string& key) const { return current.p()+offsets.at(key); }
+    void select(int step) const {
+        gpu(cudaMemcpyAsync(current.p(),all.p()+size_t(step)*all.cols,current.bytes(),
+                            cudaMemcpyDeviceToDevice,cudaStreamPerThread));
     }
 };
 
 struct Net : Tensors {
+    bool fast=false;
+    mutable GemmPlans plans;
     bool tensorAttention=false;
     std::map<string,Packed> packed;
     void prepareBf16() {
@@ -147,6 +196,25 @@ struct Net : Tensors {
             if (name.size()<7 || name.substr(name.size()-7)!=".weight") continue;
             packed.emplace(name,Packed(w));
             w.data.reset();  // retain dimensions for shape validation
+        }
+        if (fast) {
+            for (const auto& [name,w] : items) {
+                const string tail=".mlp.w1.weight";
+                if (name.size()<tail.size() || name.substr(name.size()-tail.size())!=tail) continue;
+                string other=name.substr(0,name.size()-tail.size())+".mlp.w3.weight";
+                get(other).shape(w.rows,w.cols);
+                check(w.rows%8==0 && w.rows<=INT_MAX/2,"Invalid SwiGLU width");
+                Packed pair(2*w.rows,w.cols);
+                size_t half=size_t(w.rows)*pair.pitch;
+                auto copy=[&](const string& key, size_t offset) {
+                    gpu(cudaMemcpyAsync(pair.data.get()+offset,packed.at(key).data.get(),
+                                        half*sizeof(__nv_bfloat16),cudaMemcpyDeviceToDevice,cudaStreamPerThread));
+                    packed.erase(key);
+                };
+                copy(name,0);
+                copy(other,half);
+                packed.emplace(name,std::move(pair));
+            }
         }
     }
     cublasHandle_t handle;
@@ -177,7 +245,15 @@ struct Net : Tensors {
         }
         throw std::runtime_error("Unknown SimpleFold2 structure network");
     }
-    Matrix linear(const Matrix& x, const string& key) const {
+    const float* bias(const string& key,int d) const {
+        return has(key+".bias") ? ptr(key+".bias",d) : nullptr;
+    }
+    void gemm(const Packed& a, const string& key, Matrix& y) const {
+        auto& w=packed.at(key+".weight");
+        check(w.pitch==a.pitch,"Invalid packed input");
+        plans.multiply(handle,w.data.get(),a.data.get(),y.p(),y.cols,y.rows,w.pitch);
+    }
+    Matrix linear(const Matrix& x, const string& key, bool withBias=true) const {
         const auto& w=get(key+".weight");
         check(w.cols==x.cols, "Input dimension mismatch at "+key);
         Matrix y(x.rows,w.rows);
@@ -186,13 +262,9 @@ struct Net : Tensors {
             blas(cublasSgemm(handle,CUBLAS_OP_T,CUBLAS_OP_N,w.rows,x.rows,x.cols,
                              &one,w.p(),x.cols,x.p(),x.cols,&zero,y.p(),w.rows));
         } else {
-            auto& b=packed.at(key+".weight");
-            Packed a(x);
-            blas(cublasGemmEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,w.rows,x.rows,b.pitch,
-                              &one,b.data.get(),CUDA_R_16BF,b.pitch,a.data.get(),CUDA_R_16BF,a.pitch,
-                              &zero,y.p(),CUDA_R_32F,w.rows,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+            gemm(Packed(x),key,y);
         }
-        if (has(key+".bias"))
+        if (withBias && has(key+".bias"))
             biasK<<<blocks(y.size()),256>>>(y.p(),ptr(key+".bias",y.cols),y.size(),y.cols);
         return y;
     }
@@ -206,23 +278,55 @@ struct Net : Tensors {
     Matrix project(const Matrix& x, const string& key) const {
         return norm(linear(x,key+".proj"),key+".norm");
     }
-    Matrix attention(const Matrix& x, const string& key, const Matrix& rope, bool local) const {
-        int n=x.rows, d=x.cols;
+    Matrix attention(const Matrix& x, const string& key, const Matrix& rope, bool local,
+                     int batch, const float* mod) const {
+        int n=x.rows/batch, d=x.cols;
         check(d%64==0 && (local || n<=8192), "Unsupported attention dimensions");
-        rope.shape(n,64);
-        auto qkv=linear(x,key+".qkv");
-        qkv.shape(n,3*d);
-        Matrix out(n,d);
-        rotateK<<<dim3(n*(d/64),2),32>>>(qkv.p(),rope.p(),ptr(key+".q_norm.scale",64),
+        rope.shape(x.rows,64);
+        Matrix qkv;
+        if (fast) {
+            get(key+".qkv.weight").shape(3*d,d);
+            Packed normed(x.rows,d);
+            normK<<<x.rows,256>>>(x.p(),nullptr,d,1e-6f,nullptr,nullptr,mod,normed.data.get());
+            qkv=Matrix(x.rows,3*d);
+            gemm(normed,key+".qkv",qkv);
+            if (auto b=bias(key+".qkv",3*d))
+                biasK<<<blocks(qkv.size()),256>>>(qkv.p(),b,qkv.size(),qkv.cols);
+        } else {
+            qkv=linear(norm(x,"",mod),key+".qkv");
+        }
+        qkv.shape(x.rows,3*d);
+        Matrix out(x.rows,d);
+        rotateK<<<dim3(x.rows*(d/64),2),32>>>(qkv.p(),rope.p(),ptr(key+".q_norm.scale",64),
                                           ptr(key+".k_norm.scale",64),d/64);
         if (tensorAttention) {
-            attentionBF<<<dim3((n+31)/32,d/64),64>>>(qkv.p(),out.p(),n,d,local);
+            attentionBF<<<dim3((n+31)/32,d/64,batch),64>>>(qkv.p(),out.p(),n,d,local);
         } else {
-            attentionK<<<dim3(n,d/64),256,(local ? 128 : n)*sizeof(float)>>>(qkv.p(),out.p(),n,d,local);
+            attentionK<<<dim3(n,d/64,batch),256,(local ? 128 : n)*sizeof(float)>>>(qkv.p(),out.p(),n,d,local);
         }
-        return linear(out,key+".proj");
+        return linear(out,key+".proj",!fast);
     }
-    Matrix trunk(Matrix x, const string& name, const Matrix& rope, const Matrix& cond={}) const {
+    void fastMlp(Matrix& x, const Matrix& attn, const string& k, const float* m) const {
+        int d=x.cols, rows=x.rows;
+        attn.shape(rows,d);
+        auto mlp=k+"mlp.";
+        int h=get(mlp+"w1.weight").rows;
+        get(mlp+"w1.weight").shape(h,d);
+        get(mlp+"w2.weight").shape(d,h);
+        Packed normed(rows,d);
+        normK<<<rows,256>>>(x.p(),nullptr,d,1e-6f,nullptr,nullptr,m ? m+3*d : nullptr,
+                            normed.data.get(),x.p(),attn.p(),m ? m+2*d : nullptr,bias(k+"attn.proj",d));
+        Matrix pair(rows,2*h);
+        gemm(normed,mlp+"w1",pair);
+        Packed hidden(rows,h);
+        swiPackK<<<blocks(rows*h),256>>>(hidden.data.get(),pair.p(),rows*h,h,
+                                         bias(mlp+"w1",h),bias(mlp+"w3",h));
+        Matrix delta(rows,d);
+        gemm(hidden,mlp+"w2",delta);
+        addK<<<blocks(x.size()),256>>>(x.p(),delta.p(),m ? m+5*d : nullptr,x.size(),d,bias(mlp+"w2",d));
+    }
+    Matrix trunk(Matrix x, const string& name, const Matrix& rope, const Matrix& cond={},
+                 int batch=1, const Conditions* cache=nullptr) const {
         int d=x.cols;
         bool local=name=="atom_encoder" || name=="atom_decoder";
         Matrix c;
@@ -235,8 +339,12 @@ struct Net : Tensors {
                 ada=linear(c,k+"adaLN_modulation.adaLN_modulation.1");
                 ada.shape(1,6*d);
             }
-            float* m=ada.p();
-            auto a=attention(norm(x,"",m),k+"attn",rope,local);
+            const float* m=cache ? cache->at(k) : ada.p();
+            auto a=attention(x,k+"attn",rope,local,batch,m);
+            if (fast) {
+                fastMlp(x,a,k,m);
+                continue;
+            }
             add(x,a,m ? m+2*d : nullptr);
             auto u=norm(x,"",m ? m+3*d : nullptr);
             auto f=silu(linear(u,k+"mlp.w1"),linear(u,k+"mlp.w3"));

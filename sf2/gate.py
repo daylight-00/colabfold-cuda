@@ -53,26 +53,55 @@ def check_bf16(args, root):
     command = [str(args.binary.resolve()), f"--weights-dir={args.weights_dir}", "--bf16",
                f"--seed={args.seed}", f"--steps={args.steps}", f"--samples={args.samples}"]
     jobs = [f"--job={job}" for job in args.jobs]
-    for extra in ([], ["--fp32-attention"]):
+    modes = [[], ["--fp32-attention"], ["--fast"]]
+    if args.samples > 1 and all(not json.loads((job / "job.json").read_text())["seeds"] for job in args.jobs):
+        modes.extend([["--fast", f"--pose-batch={n}"] for n in sorted({2, min(5, args.samples)})])
+    for extra in modes:
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             eager, graph = Path(tmp) / "eager", Path(tmp) / "graph"
             subprocess.run(command + extra + [f"--out={eager}"] + jobs, check=True)
             subprocess.run(command + extra + [f"--out={graph}", "--graph"] + jobs[::-1], check=True)
             for job in args.jobs:
+                seen = set()
                 for seed in range(args.seed, args.seed + args.samples):
                     rel = Path(job.name) / f"seed_{seed}" / f"{job.name}_seed_{seed}_sample_0.cif"
                     read_pose(eager / rel, job / "template.cif")
-                    if (eager / rel).read_bytes() != (graph / rel).read_bytes():
+                    content = (eager / rel).read_bytes()
+                    if content in seen:
+                        raise RuntimeError(f"Duplicate seed coordinates for {rel}")
+                    seen.add(content)
+                    if content != (graph / rel).read_bytes():
                         raise RuntimeError(f"Graph changed {rel}")
+
+
+def check_seed_order(args, root, command, jobs):
+    # A matching graph alone cannot detect a swapped seed or a bad tail.
+    # Check every pose against its own unbatched FP32 output.
+    if args.samples < 2 or any(json.loads((j / "job.json").read_text())["seeds"] for j in args.jobs):
+        return
+    for width in sorted({2, min(5, args.samples)}):
+        dest = root / f"batch-{width}"
+        subprocess.run(command + [f"--out={dest}", "--graph", f"--pose-batch={width}"] + jobs, check=True)
+        for job in args.jobs:
+            for seed in range(args.seed, args.seed + args.samples):
+                rel = Path(job.name) / f"seed_{seed}" / f"{job.name}_seed_{seed}_sample_0.cif"
+                ref = read_pose(root / rel, job / "template.cif")
+                actual = read_pose(dest / rel, job / "template.cif")
+                rmsd = np.sqrt(np.sum((actual - ref)**2, axis=1).mean())
+                if rmsd >= args.max_rmsd:
+                    raise RuntimeError(f"Batch {width} changed {rel} by {rmsd:g} A")
 
 
 def main(args):
     with tempfile.TemporaryDirectory() as tmp:
         if args.check_bf16:
             check_bf16(args, tmp)
-        command = [str(args.binary.resolve()), f"--weights-dir={args.weights_dir}", f"--out={tmp}",
-                   f"--seed={args.seed}", f"--steps={args.steps}", f"--samples={args.samples}", "--trace"]
-        subprocess.run(command + [f"--job={job}" for job in args.jobs], check=True)
+        command = [str(args.binary.resolve()), f"--weights-dir={args.weights_dir}",
+                   f"--seed={args.seed}", f"--steps={args.steps}", f"--samples={args.samples}"]
+        jobs = [f"--job={job}" for job in args.jobs]
+        subprocess.run(command + [f"--out={tmp}", "--trace"] + jobs, check=True)
+        if args.check_bf16:
+            check_seed_order(args, Path(tmp), command, jobs)
         # A warm repeat after different inputs must reproduce the cold pose.
         cold = args.jobs[0]
         other = Path(tmp) / ".warm"
@@ -126,7 +155,7 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--samples", type=int, default=1)
     parser.add_argument("--check-bf16", action="store_true",
-                        help="Also verify both BF16 attention modes against their eager runs")
+                        help="Check BF16 graph replay, including fast and shared-feature pose batches")
     parser.add_argument("--attention", choices=("sdpa", "flex"), default="sdpa")
     parser.add_argument("--max-rmsd", type=float, default=0.01, help="Unaligned overall and ligand RMSD limits in Angstrom")
     main(parser.parse_args())

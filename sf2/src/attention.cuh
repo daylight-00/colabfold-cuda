@@ -20,6 +20,8 @@ __device__ __forceinline__ void mmaBF(float* c, const unsigned* a, unsigned b0, 
 #endif
 
 __global__ void attentionBF(const float* qkv, float* out, int n, int d, bool local) {
+    qkv+=size_t(blockIdx.z)*n*3*d;
+    out+=size_t(blockIdx.z)*n*d;
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     __shared__ unsigned keys[32][36], values[32][36];
     int lane=threadIdx.x%32, group=lane/4, pair=lane%4;
