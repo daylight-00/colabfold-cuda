@@ -2,7 +2,7 @@
 
 `cf-sf2` generates one mmCIF per seed from a prepared job. Its default five poses use seeds 42–46 and 200 steps. The executable loads the original local FP32 structure weights once and runs the encoding trunk, atom encoder, flow transformer, atom decoder and sampler in C++/CUDA. The separate preparation tool uses Apple's chemistry, E1-600m, ESM-C 6B and learned layer mix. Only preparation and reference checks require Python.
 
-The CUDA sampler has been exercised with **SimpleFold2-155M and SimpleFold2-3B**. Use the structures as inputs to a separate coordinate-based scorer such as CORE-N5. The port has no confidence model, PAE, ipTM or ranking. B-factors are zero. It does not run CORE.
+The CUDA sampler has generated coordinates with the **155M, 410M, 850M and 3B** checkpoints. The [numerical checks](../dev/sf2.md) describe the specific models and modes tested against Apple. Use the structures as inputs to a separate coordinate-based scorer such as CORE-N5. The port has no confidence model, PAE, ipTM or ranking. B-factors are zero.
 
 ## Local inputs
 
@@ -12,7 +12,7 @@ Use Python 3.12 with [Apple SimpleFold2 at 79af3612](https://github.com/apple-ai
 
 | Variable | Input |
 |---|---|
-| `SF2` | [Apple SimpleFold2-155M](https://huggingface.co/apple/simplefold2_155m) or [SimpleFold2-3B](https://huggingface.co/apple/simplefold2_3b) with the original `config.yaml` and safetensors. Include the index and all three shards for 3B. Preparation verifies the weight hashes against Apple's release metadata. |
+| `SF2` | A local directory from [Apple's model registry](https://github.com/apple-aiml-research/ml-simplefold/blob/79af3612c0aa8972e4133085bbca23434b0bfb29/simplefold2/model/registry.py) with the original `config.yaml` and safetensors. Include the index and all three shards for 3B. Preparation verifies the weight hashes against Apple's release metadata. |
 | `E1` | [Profluent E1-600m at 52d959fb](https://huggingface.co/Profluent-Bio/E1-600m/tree/52d959fb87a609d15cf223a485127b29ed5c382a). See the [E1 license](https://github.com/Profluent-AI/E1/blob/main/LICENSE). |
 | `ESMC` | [Biohub ESM-C 6B at 89c554c4](https://huggingface.co/biohub/ESMC-6B/tree/89c554c46a44d825fbfbe3ce2a6bdc539770bdaa). See the [model card and third-party notices](https://huggingface.co/biohub/ESMC-6B/blob/89c554c46a44d825fbfbe3ce2a6bdc539770bdaa/README.md). |
 
@@ -21,6 +21,7 @@ Use Python 3.12 with [Apple SimpleFold2 at 79af3612](https://github.com/apple-ai
 From the repository root, with `APPLE` pointing to the pinned Apple source checkout and the three variables above set to local directories, run
 
 ```bash
+git submodule update --init cpp
 bash build.sh sf2
 python sf2/prepare.py "$APPLE/examples/protein_smiles_ligand.json" \
   --weights-dir "$SF2" --esmc "$ESMC" --e1 "$E1" --stream-esmc \
@@ -43,6 +44,20 @@ python sf2/gate.py --weights-dir "$SF2" --attention flex --steps 200 --samples 5
 ```
 
 The sampler requires unpadded inputs, contiguous atom groups, 64-channel attention heads and at most 8,192 tokens. GPU memory may impose a lower limit. The 3B checkpoint requires room for all original FP32 weights during loading, including in BF16 mode.
+
+## Check the five-pose path
+
+Reuse the single-sequence example prepared above with `--gate`. This short test compares FP32 to Apple over eight steps and checks BF16 graph replay against eager execution in the same mode. The second command runs the 100-step throughput configuration. Use a fresh output directory for each run.
+
+```bash
+python sf2/gate.py --weights-dir "$SF2" --attention flex --steps 8 --samples 5 \
+  --check-bf16 work/inputs/cdk2_smiles_ligand
+./cf-sf2 --weights-dir="$SF2" --job=work/inputs/cdk2_smiles_ligand \
+  --out=work/poses-100 --seed=42 --samples=5 --steps=100 \
+  --bf16 --graph --fast --pose-batch=5
+```
+
+Read the five `sample_0.cif` files in numeric seed order. The Apple example assigns chain `L` to the ligand. Use the chain IDs in each query when interpreting other jobs. Compare the atom identifiers and order across poses before scoring them.
 
 ## Five poses from one MSA context
 
