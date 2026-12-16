@@ -1,5 +1,6 @@
 // Standalone coordinate-only SimpleFold2 port for research. See ../NOTICE.
 #include "sampler.cuh"
+#include "sequence.cuh"
 #include <charconv>
 #include <chrono>
 
@@ -12,17 +13,24 @@ int number(const string& text, int low, int high) {
     return x;
 }
 int run(int argc, char** argv) {
-    fs::path dir, out;
-    vector<fs::path> jobs;
+    fs::path dir, out, e1Dir, esmcDir, ccd;
+    using Clock=std::chrono::steady_clock;
+    auto entered=Clock::now();
+    std::cerr << "cf-sf2 | SimpleFold2 with Profluent-E1 and ESM-C | research only\n";
+    vector<std::pair<bool,string>> sources;
+    vector<Query> jobs;
+    string cache="host";
     int steps=200, samples=5, seed=42, poseBatch=1;
     bool fast=false, tune=false;
     bool trace=false, tf32=false, bf16=false, graph=false, denseAttention=false;
     for (int i=1; i<argc; ++i) {
         string a=argv[i];
         if (a=="--help") {
-            std::cout << "cf-sf2 --weights-dir=DIR --job=DIR [--job=DIR ...] --out=DIR\n"
-                         "       [--steps=200] [--seed=42] [--samples=5] [--tf32 | --bf16 [--fp32-attention]] [--graph] [--trace]\n       [--fast] [--pose-batch=1] [--tune]\n"
-                         "Prepared SimpleFold2 jobs, one mmCIF per consecutive seed. Research only.\n";
+            std::cout << "cf-sf2 --weights-dir=DIR --e1=DIR --esmc=DIR --sequence=SEQ --out=DIR\n"
+                         "       or --job=FASTA|JSON|PREPARED_DIR (repeatable, PLMs for native jobs)\n"
+                         "       [--steps=200] [--seed=42] [--samples=5] [--tf32 | --bf16 [--fp32-attention]] [--graph] [--trace]\n"
+                         "       [--plm-cache=host|device|none] [--ccd-dir=DIR] [--fast] [--pose-batch=1] [--tune]\n"
+                         "SimpleFold2 protein sequences or prepared jobs, one mmCIF per consecutive seed. Research only.\n";
             return 0;
         }
         if (a=="--trace") trace=true;
@@ -33,7 +41,12 @@ int run(int argc, char** argv) {
         else if (a=="--bf16") bf16=true;
         else if (a=="--graph") graph=true;
         else if (a=="--fp32-attention") denseAttention=true;
-        else if (a.find("--job=")==0) jobs.emplace_back(a.substr(6));
+        else if (a.find("--job=")==0) sources.emplace_back(false,a.substr(6));
+        else if (a.find("--ccd-dir=")==0) ccd=a.substr(10);
+        else if (a.find("--sequence=")==0) sources.emplace_back(true,a.substr(11));
+        else if (a.find("--plm-cache=")==0) cache=a.substr(12);
+        else if (a.find("--esmc=")==0) esmcDir=a.substr(7);
+        else if (a.find("--e1=")==0) e1Dir=a.substr(5);
         else if (a.find("--out=")==0) out=a.substr(6);
         else if (a.find("--weights-dir=")==0) dir=a.substr(14);
         else if (a.find("--steps=")==0) steps=number(a.substr(8),1,10000);
@@ -41,11 +54,27 @@ int run(int argc, char** argv) {
         else if (a.find("--seed=")==0) seed=number(a.substr(7),0,INT_MAX-10000);
         else throw std::runtime_error("Unknown argument "+a);
     }
-    check(!dir.empty() && !jobs.empty() && !out.empty(), "Require --weights-dir, --job and --out. See --help");
+    check(!dir.empty() && !sources.empty() && !out.empty(), "Require --weights-dir, --sequence or --job, and --out. See --help");
     check(!(tf32 && bf16),"--bf16 and --tf32 are mutually exclusive");
     check(!denseAttention || bf16,"--fp32-attention requires --bf16");
     check(bf16 || !(fast || tune),"--fast and --tune require --bf16");
     check(!trace || poseBatch==1,"--trace requires --pose-batch=1");
+    check(cache=="host" || cache=="device" || cache=="none","Invalid --plm-cache");
+    std::set<string> names;
+    bool native=false;
+    vector<double> parse;
+    for (auto& [literal,src]:sources) {
+        auto tick=Clock::now();
+        check(!src.empty(),"Empty input");
+        jobs.push_back(literal?Query::sequence(src):Query::fromJob(src,ccd));
+        auto& q=jobs.back();
+        parse.push_back(std::chrono::duration<double>(Clock::now()-tick).count());
+        check(!q.name.empty() && q.name!="." && q.name!=".." && fs::path(q.name).filename()==q.name &&
+              q.name.find(char(0))==string::npos && names.insert(q.name).second,"Invalid or duplicate job name");
+        check(!fs::exists(out/q.name),"Output exists: "+(out/q.name).string());
+        native|=q.prepared.empty();
+    }
+    check(!native || (!e1Dir.empty() && !esmcDir.empty()),"Native jobs require --e1 and --esmc");
     cudaMemPool_t pool;
     gpu(cudaDeviceGetDefaultMemPool(&pool,0));
     uint64_t limit=UINT64_MAX;
@@ -53,17 +82,28 @@ int run(int argc, char** argv) {
     Net net(tf32);
     net.fast=fast;
     net.plans.enabled=tune;
-    net.weights(dir);
-    net.validate();
     net.tensorAttention=bf16 && !denseAttention;
-    if (bf16) net.prepareBf16();
-    for (auto path : jobs) {
-        if (path.filename().empty()) path=path.parent_path();
-        string name=path.filename().string();
-        check(!name.empty() && name!="." && name!="..", "Invalid job path");
-        auto info=lf::JsonReader(readText(path/"job.json"),true).parse();
-        auto& seeds=field(info,"seeds");
-        check(seeds.isArray(),"Invalid seed list");
+    if (bf16) net.loadBf16(dir);
+    else net.weights(dir);
+    net.validate();
+    std::unique_ptr<NativeInput> input;
+    if (native) {
+        cudaDeviceProp props;
+        gpu(cudaGetDeviceProperties(&props,0));
+        check(props.major>=8,"Native PLMs require sm_80 or newer");
+    }
+    if (native) input=std::make_unique<NativeInput>(net,e1Dir,esmcDir,cache);
+    for (size_t index=0;index<jobs.size();++index) {
+        auto& query=jobs[index];
+        auto start=Clock::now();
+        auto& name=query.name;
+        auto& path=query.prepared;
+        lf::Json info,seeds;
+        if (!path.empty()) {
+            info=lf::JsonReader(readText(path/"job.json"),true).parse();
+            seeds=field(info,"seeds");
+            check(seeds.isArray(),"Invalid seed list");
+        }
         if (!seeds.a.empty()) {
             check(poseBatch==1,"Pose batching requires shared MSA features");
             for (int i=0; i<samples; ++i) {
@@ -73,12 +113,23 @@ int run(int argc, char** argv) {
                       "Missing prepared MSA seed "+std::to_string(seed+i));
             }
         }
-        auto tmpl=readText(path/"template.cif");
+        string tmpl;
         auto dest=out/name;
         check(!fs::exists(dest),"Output exists: "+dest.string());
         std::unique_ptr<Job> job;
         std::unique_ptr<VelocityGraph> replay;
-        auto start=std::chrono::steady_clock::now();
+        if (!query.ligands.empty())
+            std::cerr << "cf-sf2: experimental native ligand geometry and spectral features differ from Apple preparation.\n";
+        double prep=0;
+        if (path.empty()) {
+            auto data=input->make(query,tmpl);
+            prep=parse[index]+std::chrono::duration<double>(Clock::now()-start).count();
+            if (trace) {
+                fs::create_directories(dest);
+                for (auto& [key,m]:data.items) dump(dest/(key+".f32"),m);
+            }
+            job=std::make_unique<Job>(net,std::move(data));
+        } else tmpl=readText(path/"template.cif");
         for (int i=0; i<samples; i+=poseBatch) {
             int count=std::min(poseBatch,samples-i);
             string s=std::to_string(seed+i);
@@ -107,13 +158,15 @@ int run(int argc, char** argv) {
                 writePose(dest/("seed_"+s)/(name+"_seed_"+s+"_sample_0.cif"),tmpl,pose);
             }
         }
-        auto elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+        auto elapsed=parse[index]+std::chrono::duration<double>(Clock::now()-start).count();
         std::cout << name << "  atoms=" << job->n << " tokens=" << job->t << " samples=" << samples
                   << " seed=" << seed << " steps=" << steps << " precision=" << (bf16 ? "bf16" : tf32 ? "tf32" : "fp32") << " graph=" << graph
                   << " attention=" << (net.tensorAttention ? "bf16" : "fp32")
                   << " fast=" << fast << " pose_batch=" << poseBatch << " tune=" << tune
-                  << " seconds=" << elapsed << std::endl;
+                  << " native=" << path.empty() << " input_seconds=" << prep << " seconds=" << elapsed << std::endl;
     }
+    std::cerr << "cf-sf2: process_seconds=" << std::chrono::duration<double>(Clock::now()-entered).count()
+              << " jobs=" << jobs.size() << "\n";
     return 0;
 }
 }  // namespace sf2

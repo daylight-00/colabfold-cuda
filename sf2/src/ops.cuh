@@ -182,7 +182,7 @@ struct Net : Tensors {
     mutable GemmPlans plans;
     bool tensorAttention=false;
     std::map<string,Packed> packed;
-    void prepareBf16() {
+    void loadBf16(const fs::path& dir) {
         cudaDeviceProp prop;
         gpu(cudaGetDeviceProperties(&prop,0));
         check(prop.major>=8,"--bf16 requires compute capability 8.0 or later");
@@ -191,12 +191,14 @@ struct Net : Tensors {
             gpu(cudaFuncGetAttributes(&attr,attentionBF));
             check(attr.ptxVersion>=80,"BF16 attention needs a build targeting sm_80 or later");
         }
-        for (auto& [name,w] : items) {
-            if (w.rows==1 || w.cols==1 || name=="velocity_module.linear.weight") continue;
-            if (name.size()<7 || name.substr(name.size()-7)!=".weight") continue;
+        // Stream each projection directly into its final precision. A 3B
+        // checkpoint would otherwise need the full 13 GB FP32 allocation.
+        weights(dir,[&](const string& name,Matrix& w) {
+            if (w.rows==1 || w.cols==1 || name=="velocity_module.linear.weight") return;
+            if (name.size()<7 || name.substr(name.size()-7)!=".weight") return;
             packed.emplace(name,Packed(w));
             w.data.reset();  // retain dimensions for shape validation
-        }
+        });
         if (fast) {
             for (const auto& [name,w] : items) {
                 const string tail=".mlp.w1.weight";

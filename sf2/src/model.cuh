@@ -40,6 +40,10 @@ struct Job : Tensors {
     Conditions cache;
     Job(const Net& net, const fs::path& path) : net(net) {
         load(path);
+        initialize();
+    }
+    Job(const Net& net,Tensors inputs) : Tensors(std::move(inputs)),net(net) { initialize(); }
+    void initialize() {
         n=get("atom").rows; t=get("token").rows;
         check(t<=8192 && t<=n && n<=262144, "Unsupported token or atom count");
         d=net.get("residue_input_proj.proj.weight").rows;

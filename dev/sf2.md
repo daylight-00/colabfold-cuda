@@ -124,3 +124,26 @@ A separate native diagnostic build recorded the initial noise and 100 churn draw
 The downstream CORE-N5 implementation aligns each ensemble to the first pose's pocket, matches ligand atoms by element and averages the three nearest distances capped at 2 Å. Comparing the two batched paths gave MAE 0.0291 and Spearman ρ 0.958. Both ranked 8wdx, 7un0 and 7faj highest. The largest score change was 0.152 on 7mdp. The strict success indicator agreed for every seed, with 42 successful poses on nine complexes. Physical validity alone differed, with 57 valid Apple poses and 58 native poses.
 
 For context, five serial Apple calls took a median 15.98 s after compilation. Native batch 5 was 2.11× faster by paired ratios. Apple serial versus native batch had CORE-N5 MAE 0.0256, Spearman ρ 0.972 and median pocket-aligned ligand RMSD 0.038 Å. Switching from serial to batched sampling within Apple alone gave MAE 0.0289, ρ 0.944 and 0.034 Å. All three modes agreed on the success classification of every pose. The three highest-ranked complexes were the same, with a different order in the serial run.
+
+## Native input
+
+The native path accepts standard proteins without an MSA. It reads the original Profluent-E1 600M and ESM-C 6B safetensors, including the ESM-C sharded index. The frozen PLM weights are distinct from the structure weights. The native PLMs always use BF16 projections with FP32 accumulation. The optional BF16 structure loader packs one projection at a time. The original prepared-directory interface remains available for validation and for unsupported input types.
+
+The E1 mix includes the input embedding and ends with the last normalized output. The ESM-C mix takes each of 80 block outputs followed by the normalized final state. The embedding-first callback in the EF2 tower would shift the indices. The two learned mixtures are RMS-normalized separately. The standard residue dictionary is generated once for the whole alphabet by `python sf2/export_residues.py`. The predictor does not load this tool or use per-query Python.
+
+### Checks on RTX 4070 Ti, 12 GiB
+
+- The native regression ran with empty executable and Python search paths in the child process. On Apple's 76-residue ubiquitin, the 155M checkpoint with FP32 structure arithmetic, seed 42 and 200 steps gave relative L2 errors of 0.01145 for E1 and 0.00646 for ESM-C against the Apple-prepared mixtures. The atom and token indices matched. The maximum absolute difference in non-PLM input features was below 0.000001. After fitting all 601 heavy atoms, the RMSD against the same CUDA sampler with Apple-prepared inputs was 0.021 Å. This comparison isolates input preparation.
+- An intervening prepared job followed by the same native sequence in FASTA gave a byte-identical mmCIF. The Apple GCN4 homodimer JSON and colon-separated FASTA gave five identical pairs of mmCIFs using BF16, CUDA Graph, fast projections and pose batch five at 100 steps. The eight-step prepared-input gate against Apple passed for two seeds with BF16 replay checks.
+- The 410M, 850M and 3B checkpoints each produced a finite 601-atom mmCIF directly from the ubiquitin sequence at 100 steps in BF16. These are smoke tests. The device-resident PLM cache requires a larger GPU and has not been validated.
+- **Ligands remain experimental.** A local ATP component and the Apple CDK2 SMILES example produced parseable files. In the CDK2 case, both paths contained 2,397 protein atoms and 13 ligand atoms. The 155M 200-step run at seed 42 gave a protein RMSD of 0.065 Å and a ligand RMSD of 1.17 Å after fitting the protein and using one chirality-preserving SMILES graph match. Canonicalizing that SMILES before native input changed the ligand difference to 0.48 Å. Neither measures agreement with an experimental structure. Native geometry, atom order and the eigenbasis can all change the result. Use Apple preparation for reference-sensitive ligand comparisons.
+- The final 155M regression on one device took 10.72 s for the first native job and 1.71 s for a repeated native job, including 10.18 s and 1.21 s of input processing respectively. The complete process with an additional prepared reference job took 13.22 s before teardown. A separate run on the second GPU during concurrent testing had a 41 s repeat. These isolated observations reflect host staging and system load. They cannot establish a steady-state rate or a speedup over EF2. No confidence or external scoring was run.
+
+For a regression check, use the 155M checkpoint and the Apple checkout described in the [user guide](../sf2/README.md). The first command prepares the reference only. The second uses NumPy and safetensors for comparison and invokes the standalone binary directly.
+
+```bash
+python sf2/prepare.py "$APPLE/examples/monomer_ubiquitin.json" --weights-dir "$SF2" \
+  --esmc "$ESMC" --e1 "$E1" --out work/native-reference --msa-mode single --stream-esmc
+python sf2/check_native.py --weights-dir "$SF2" --esmc "$ESMC" --e1 "$E1" \
+  --example "$APPLE/examples/monomer_ubiquitin.json" --prepared work/native-reference/ubiquitin
+```

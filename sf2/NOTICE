@@ -6,7 +6,15 @@ The original model agreement is in LICENSE_MODEL. The source code notice and
 MIT license are in LICENSE.apple. The separate E1 and ESM-C releases retain
 their respective terms. No trained weights are included.
 
+Native single-sequence inference also uses Profluent-E1 (Copyright 2025
+Profluent Bio Inc.) and Biohub ESM-C 6B. See LICENSE.e1 and NOTICE.e1.
+The CUDA tower implementations and checkpoint readers are new to this port.
+The optional ligand front end uses the existing colabfold-cpp chemistry code.
+
 Changes in this derivative
+- Added direct single-sequence input, a native standard protein dictionary,
+  local PLM loading and mixing, and experimental native ligand features.
+- Pack BF16 structure projections during loading.
 - Split Apple preprocessing and PLM inference from coordinate sampling.
 - Added optional host staging of the ESM-C transformer blocks.
 - Implemented the structure network, local attention and sampler in CUDA.

@@ -6,6 +6,7 @@
 #include <climits>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <sstream>
 
@@ -78,7 +79,8 @@ struct Tensors {
         v.shape(1, cols);
         return v.p();
     }
-    void load(const fs::path& file) {
+    using OnWeight=std::function<void(const string&,Matrix&)>;
+    void load(const fs::path& file,const OnWeight& onWeight={}) {
         std::ifstream in(file, std::ios::binary);
         uint64_t n = 0;
         in.read(reinterpret_cast<char*>(&n), 8);
@@ -107,10 +109,11 @@ struct Tensors {
                 check(in.good(), "Short read of " + name);
                 gpu(cudaMemcpy(m.p()+i/4, buffer.data(), len, cudaMemcpyHostToDevice));
             }
+            if (onWeight) onWeight(name,m);
             items.emplace(name, std::move(m));
         }
     }
-    void weights(const fs::path& dir) {
+    void weights(const fs::path& dir,const OnWeight& onWeight={}) {
         if (fs::exists(dir/"model.safetensors.index.json")) {
             auto index = lf::JsonReader(readText(dir/"model.safetensors.index.json"), true).parse();
             std::map<string, bool> files;
@@ -119,8 +122,8 @@ struct Tensors {
                       "Invalid shard name");
                 files[shard.s] = true;
             }
-            for (auto& entry : files) load(dir/entry.first);
-        } else load(dir/"model.safetensors");
+            for (auto& entry : files) load(dir/entry.first,onWeight);
+        } else load(dir/"model.safetensors",onWeight);
     }
 };
 

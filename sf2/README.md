@@ -1,6 +1,6 @@
 # SimpleFold2 coordinates on CUDA
 
-`cf-sf2` generates one mmCIF per seed from a prepared job. Its default five poses use seeds 42–46 and 200 steps. The executable loads the original local FP32 structure weights once and runs the encoding trunk, atom encoder, flow transformer, atom decoder and sampler in C++/CUDA. The separate preparation tool uses Apple's chemistry, E1-600m, ESM-C 6B and learned layer mix. Only preparation and reference checks require Python.
+**Profluent-E1** and **ESM-C 6B** run inside `cf-sf2` from local safetensors. A standard protein sequence goes directly to mmCIF in one C++/CUDA process, with no Python, PyTorch, MSA search or network access. The default generates five poses at seeds 42–46, with 200 steps per pose.
 
 The CUDA sampler has generated coordinates with the **155M, 410M, 850M and 3B** checkpoints. The [numerical checks](../dev/sf2.md) describe the specific models and modes tested against Apple. Use the structures as inputs to a separate coordinate-based scorer such as CORE-N5. The port has no confidence model, PAE, ipTM or ranking. B-factors are zero.
 
@@ -8,21 +8,40 @@ The CUDA sampler has generated coordinates with the **155M, 410M, 850M and 3B** 
 
 This is a research derivative. Apple Machine Learning Research Model is licensed under the Apple Machine Learning Research Model License Agreement. Review [the agreement](LICENSE_MODEL) and [changes and notices](NOTICE) before use. The model is limited to non-commercial scientific research and academic development. No weights are included or fetched by the port.
 
-Use Python 3.12 with [Apple SimpleFold2 at 79af3612](https://github.com/apple-aiml-research/ml-simplefold/tree/79af3612c0aa8972e4133085bbca23434b0bfb29) and its dependencies. Supply local directories for the following releases.
+Use a CUDA toolkit with cuBLAS and a GPU with compute capability 8.0 or newer for native input. Supply local directories for these releases. The native loader checks tensor shapes and bounds. Verify the release hashes separately.
 
 | Variable | Input |
 |---|---|
-| `SF2` | A local directory from [Apple's model registry](https://github.com/apple-aiml-research/ml-simplefold/blob/79af3612c0aa8972e4133085bbca23434b0bfb29/simplefold2/model/registry.py) with the original `config.yaml` and safetensors. Include the index and all three shards for 3B. Preparation verifies the weight hashes against Apple's release metadata. |
-| `E1` | [Profluent E1-600m at 52d959fb](https://huggingface.co/Profluent-Bio/E1-600m/tree/52d959fb87a609d15cf223a485127b29ed5c382a). See the [E1 license](https://github.com/Profluent-AI/E1/blob/main/LICENSE). |
+| `SF2` | A local directory from [Apple's model registry](https://github.com/apple-aiml-research/ml-simplefold/blob/79af3612c0aa8972e4133085bbca23434b0bfb29/simplefold2/model/registry.py) with the original `config.yaml` and safetensors. Include the index and all three shards for 3B. The optional Python reference tool checks the release hashes. |
+| `E1` | [Profluent E1-600m at 52d959fb](https://huggingface.co/Profluent-Bio/E1-600m/tree/52d959fb87a609d15cf223a485127b29ed5c382a). See the [license](LICENSE.e1), [notice](NOTICE.e1) and [attribution guidelines](https://github.com/Profluent-AI/E1/blob/main/ATTRIBUTION). |
 | `ESMC` | [Biohub ESM-C 6B at 89c554c4](https://huggingface.co/biohub/ESMC-6B/tree/89c554c46a44d825fbfbe3ce2a6bdc539770bdaa). See the [model card and third-party notices](https://huggingface.co/biohub/ESMC-6B/blob/89c554c46a44d825fbfbe3ce2a6bdc539770bdaa/README.md). |
 
-## Run
+## Native single-sequence inference
 
-From the repository root, with `APPLE` pointing to the pinned Apple source checkout and the three variables above set to local directories, run
+Set `SF2`, `E1` and `ESMC` to the directories above. The example uses ubiquitin.
 
 ```bash
 git submodule update --init cpp
 bash build.sh sf2
+./cf-sf2 --weights-dir="$SF2" --e1="$E1" --esmc="$ESMC" \
+  --sequence=MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG \
+  --out=work/poses-native --seed=42 --samples=1
+```
+
+The first file is `work/poses-native/sequence/seed_42/sequence_seed_42_sample_0.cif`. Use a fresh output directory or new job names. Multiple `--job=FILE` arguments share the process and weights. Each job has its own coordinates and sampling state.
+
+- Use `:` between protein chains. Plain FASTA files use one chain per record and accept colon-separated chains. A file represents one complex. Native proteins accept the 20 standard amino acids. Typed Apple FASTA, modifications, explicit MSAs, covalent links and nucleic acids require the reference path.
+- An Apple query JSON file may contain one named query with protein chains followed by optional ligand chains. Use `chain_ids` and `sequence` for proteins. For each ligand, give one chain ID and either `smiles` or one `ccd_codes` identifier with a local `--ccd-dir=DIR` containing `CODE.cif`. Repeated CCD codes are unsupported.
+- **Experimental ligand inputs.** Native chemistry uses colabfold-cpp. SMILES atom order, reference geometry, stereochemistry and graph eigenvectors can differ from Apple's preprocessing. Use the prepared path for strict comparisons. The [validation notes](../dev/sf2.md#native-input) give the measured differences.
+- The structure model defaults to FP32. Its optional `--bf16` mode packs projections as weights load. Native PLM projections always use BF16 inputs and FP32 accumulation, including with the FP32 structure model. The native path reads the original PLM shards, independently of the INT8 packs used by `cf-ef2`.
+- `--plm-cache=host` retains about 13 GiB of projection weights in host memory between jobs. `none` rereads projections for each distinct chain, and `device` keeps them on the GPU in addition to the structure model and activations. The device option requires substantially more than 12 GiB of VRAM. Caches contain weights only. Identical chains within one complex share the same sequence features.
+- `input_seconds` includes native parsing, chemistry, both PLMs and feature packing. `seconds` includes that time, folding and mmCIF output. `process_seconds` includes startup and shared loading from entry to the end of the last job. Use an external wall timer for teardown. External scoring is excluded. Prepared directories report zero native preparation time and require separate accounting for preprocessing.
+
+## Prepared inputs and reference checks
+
+The compatibility path uses Python 3.12 with [Apple SimpleFold2 at 79af3612](https://github.com/apple-aiml-research/ml-simplefold/tree/79af3612c0aa8972e4133085bbca23434b0bfb29) and its dependencies. Set `APPLE` to the source checkout.
+
+```bash
 python sf2/prepare.py "$APPLE/examples/protein_smiles_ligand.json" \
   --weights-dir "$SF2" --esmc "$ESMC" --e1 "$E1" --stream-esmc \
   --out work/inputs --msa-mode single --gate
@@ -43,7 +62,7 @@ python sf2/gate.py --weights-dir "$SF2" --attention flex --steps 200 --samples 5
   work/inputs/cdk2_smiles_ligand
 ```
 
-The sampler requires unpadded inputs, contiguous atom groups, 64-channel attention heads and at most 8,192 tokens. GPU memory may impose a lower limit. The 3B checkpoint requires room for all original FP32 weights during loading, including in BF16 mode.
+The sampler requires unpadded inputs, contiguous atom groups, 64-channel attention heads and at most 8,192 tokens. GPU memory may impose a lower limit. For 3B on a 12 GiB card, use BF16 with the host cache. Available memory and input size determine whether a job fits.
 
 ## Check the five-pose path
 
@@ -77,4 +96,4 @@ python sf2/prepare.py "$QUERY" --weights-dir "$SF2" --esmc "$ESMC" --e1 "$E1" \
 - `--pose-batch=N` processes up to five poses from one feature file together. The default is 1. Use `--bf16 --graph --fast --pose-batch=5` for the five-pose throughput setting. Reduce the batch width to save memory. Per-seed MSA features and `--trace` require width 1.
 - `--tune` optionally times cuBLASLt algorithms for BF16 projections the first time each matrix shape is used. Timings can select different algorithms across processes. Keep this off for reproducible runs. Changes to batch width or fused operations can also change coordinates.
 - `--graph` captures the self-conditioned velocity computation once per feature file and batch width. It can also be used with FP32 or TF32. Capture time is included in the job timer.
-- The [timing study](https://arxiv.org/html/2612.08478v2#A14) includes PLMs and confidence on H100 and uses compiled PyTorch trunks. This executable times coordinate generation from prepared features. See the [benchmark and numerical checks](../dev/sf2.md) for the scope of the comparison.
+- The [timing study](https://arxiv.org/html/2612.08478v2#A14) includes PLMs and confidence on H100 and uses compiled PyTorch trunks. Historical prepared-job measurements cover coordinate generation only. Native job timings include both PLMs. See the [benchmark and numerical checks](../dev/sf2.md) for the scope of the comparison.

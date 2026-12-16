@@ -26,7 +26,7 @@ in [bench/references](bench/references/REPRODUCE.md).
 | `./cf-af3` | AlphaFold 3 and ten models built on it: Boltz-2, Chai-1, Protenix-2, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenDDE-v2, OpenBind-0, Mol-1, Helico (contact-conditioned, from `cf-mfold`'s contacts). Proteins, DNA, RNA, ligands (CCD or SMILES), glycans, modified residues, covalent bonds, templates | [`af3/`](af3/README.md) |
 | `./cf-af2` | AlphaFold 2: the five monomer models and the five multimer models | [`af2/`](af2/README.md) |
 | `./cf-ef2` | ESMFold2: a fold from the sequence alone, no alignment (fast models on ESM-C 600M and 300M, and the released models on ESM-C 6B) | [`ef2/`](ef2/README.md) |
-| `./cf-sf2` | SimpleFold2 coordinates from prepared inputs (research branch, local checkpoints, Python preparation) | [`sf2/`](sf2/README.md) |
+| `./cf-sf2` | SimpleFold2 coordinates from protein sequences using Profluent-E1 and ESM-C (research branch, local checkpoints) | [`sf2/`](sf2/README.md) |
 | `./cf-bioemu2` | BioEmu2: an ensemble of structures rather than one | [`bioemu2/`](bioemu2/README.md) |
 | `./cf-rfd4p` | RFD4-Proteina, a design model | [`rfd4p/`](rfd4p/README.md) |
 | `./cf-msap` | MSA Pairformer: residue contacts from an alignment | [`msap/`](msap/README.md) |
