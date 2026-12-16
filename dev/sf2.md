@@ -91,7 +91,7 @@ Seven RTX 4090 GPUs at 300 W ran the same 12 query-only complexes, 175–558 tok
 | Fast, five poses together | 7.651 | 1.29× | 0.0084 | 0.979 | 0.090 | 42/60 |
 | Fast, five poses together, tuned | 7.942 | 1.25× | 0.0202 | 0.944 | 0.105 | 43/60 |
 
-CORE-5N was computed separately on the five outputs. Score errors and rank correlations use the 12 ensembles. Ligand RMSD compares the 60 matched seeds to the original BF16 graph path in the output frame, without alignment or symmetry correction. Pose success requires PoseBusters validity, reference ligand RMSD below 2 Å and lDDT-PLI above 0.8. All four settings had at least one successful pose on nine complexes and the same three highest-scoring complexes.
+This table uses CORE Score 0.6.5 with OpenStructure ligand matching on the five outputs. The downstream pocket-alignment calculation is reported separately below. Score errors and rank correlations use the 12 ensembles. Ligand RMSD compares the 60 matched seeds to the original BF16 graph path in the output frame, without alignment or symmetry correction. Pose success requires PoseBusters validity, reference ligand RMSD below 2 Å and lDDT-PLI above 0.8. All four settings had at least one successful pose on nine complexes and the same three highest-scoring complexes.
 
 With five poses together and tuning off, paired speedups ranged from 1.12× to 1.60×. The largest absolute score change was 0.0333 on 7mdp. The two repeats within each configuration reproduced every mmCIF byte for byte. None of the 60 fast five-pose outputs was identical to its original BF16 counterpart. This small panel does not establish ranking equivalence on a new screen. Even on the second run alone, the tuned median was 7.850 s versus 7.638 s without tuning.
 
@@ -100,3 +100,27 @@ With five poses together and tuning off, paired speedups ranged from 1.12× to 1
 - Built for sm_75 and sm_89 and ran on sm_89. The dense attention comparison passed 48 cases across batch widths 1 and 5, both window types and 12 lengths. Maximum relative L2 error was 0.000830 or less.
 - On 155M, the five-seed, eight-step FP32 reference and BF16 replay checks passed on CDK2 and ubiquitin. For these inputs and the shared duplicate-row alignment, FP32 graph batches of 2 and 5 differed from the original per-seed coordinates by at most 0.000644 Å overall RMSD. Width 2 exercised a final group of one pose.
 - The duplicate-row alignment at seed 46 exceeded the strict first-velocity maximum error limit of 0.0002 against Apple SDPA (0.000284) and FlexAttention (0.000403). The previous build at `f8467517` reproduced the SDPA discrepancy. All 15 serial FP32 input traces, first velocities and final coordinate files were byte-identical across the two builds. The tolerance is unchanged.
+
+## Apple BF16 comparison on RTX 4090
+
+The [Apple benchmark](../sf2/bench_apple.py) uses the released 3B structure model at Apple commit [79af3612](https://github.com/apple-aiml-research/ml-simplefold/tree/79af3612c0aa8972e4133085bbca23434b0bfb29) with PyTorch 2.8.0+cu128. The released predictor normally runs the structure model in FP32. This experiment adapts it to the BF16 speed protocol. The exact casts in Apple's internal benchmark are unknown.
+
+Under BF16 autocast, the FP32 RMSNorm scale promotes Q and K while V remains BF16. The benchmark converts Q and K to V's dtype immediately before FlexAttention and passes Apple's original local block mask into the compiled trunk. It compiles the encoding trunk, both atom trunks and the flow trunk independently with static shapes and full graphs. The patch is scoped to the benchmark process.
+
+Prepare a query-only job with `sf2/prepare.py --gate` using the same checkpoint for both implementations. Each directory then contains the unpacked Apple tensors and the packed CUDA features.
+
+```bash
+python sf2/bench_apple.py --weights-dir "$SF2" --out work/apple-batch --trace-noise "$JOB_DIR"
+python sf2/bench_apple.py --weights-dir "$SF2" --out work/apple-serial --serial "$JOB_DIR"
+./cf-sf2 --weights-dir="$SF2" --out=work/native --job="$JOB_DIR" --bf16 --graph --fast --pose-batch=5 --steps=100 --samples=5
+```
+
+The serial run calls the Apple sampler once per seed. The batched run expands a single encoding across five poses and supplies an independent PyTorch generator for each pose, retaining the original sampler equations. The optional noise trace records all initial and churn draws during warm-up. Each shape receives one warm-up followed by two timed runs. Use distinct job names for repeated native inputs. In the timing files, trial zero covers the first call for the shape. The Apple timer includes the first compilation in trial zero only.
+
+On the same 12 inputs and GPU assignments as the paired 3B comparison, the compiled Apple batch took 8.19 s per five poses and native batch 5 took 7.66 s. Median paired speedup was 1.10×. The three shortest inputs (175–183 tokens) each gained at least 1.30×. At 558 tokens the Apple batch took 13.04 s and the native batch took 13.11 s. With static compilation, the first Apple call per input took a median 83.71 s including warm-up. Compiled graph counts stayed fixed across the two timed repeats for each shape.
+
+A separate native diagnostic build recorded the initial noise and 100 churn draws at each seed using the sampler's Philox kernel. All 6,060 arrays matched the batched Apple draws exactly. The median first-velocity relative L2 error was 1.34%. Across the 60 matched seeds the median ligand RMSD was 0.396 Å in the output frame and 0.039 Å after fitting the test protein to the Apple prediction's 5 Å pocket backbone. The latter used the original heavy-atom order. The largest pocket-aligned difference was 3.05 Å on 7mdp, seed 45.
+
+The downstream CORE-N5 implementation aligns each ensemble to the first pose's pocket, matches ligand atoms by element and averages the three nearest distances capped at 2 Å. Comparing the two batched paths gave MAE 0.0291 and Spearman ρ 0.958. Both ranked 8wdx, 7un0 and 7faj highest. The largest score change was 0.152 on 7mdp. The strict success indicator agreed for every seed, with 42 successful poses on nine complexes. Physical validity alone differed, with 57 valid Apple poses and 58 native poses.
+
+For context, five serial Apple calls took a median 15.98 s after compilation. Native batch 5 was 2.11× faster by paired ratios. Apple serial versus native batch had CORE-N5 MAE 0.0256, Spearman ρ 0.972 and median pocket-aligned ligand RMSD 0.038 Å. Switching from serial to batched sampling within Apple alone gave MAE 0.0289, ρ 0.944 and 0.034 Å. All three modes agreed on the success classification of every pose. The three highest-ranked complexes were the same, with a different order in the serial run.
