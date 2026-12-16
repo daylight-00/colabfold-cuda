@@ -1,6 +1,7 @@
 // The towers used by ESMFold2 and Chai-1, without loading a folding model.
 #include "../esmc.cuh"
 #include "../esm2.cuh"
+#include "../esm3_input.cuh"
 #include "../../cpp/featurise/fetch.h"
 #include <fstream>
 
@@ -54,6 +55,8 @@ static void writeOffsets(const std::string& path, const std::vector<int64_t>& of
 static const char* USAGE =
   "cf-plm --model=esm2-3b|esmc-300m|esmc-600m|esmc-6b (--sequence=SEQ | --fasta=FILE) [--out=PREFIX]\n"
   "       [--layer=K] [--weights=DIR | --weights-dir=DIR] [--fast | --exact] [--no-fp8]\n"
+  "cf-plm --model=esm3-small (--sequence=SEQ | --input=FILE.json) [--out=PREFIX]\n"
+  "       [--weights=DIR | --weights-dir=DIR] [--fast | --exact]\n"
   "  --layer     the state after K blocks: 0 the embedding, the last (30, 36 or 80; the default) after the final\n"
   "              LayerNorm, a negative K counted back from it (-1 the last); no block past it is run\n"
   "  --sequence  one protein chain: PREFIX_embeddings.npy, one float32 row per residue\n"
@@ -64,11 +67,12 @@ static const char* USAGE =
 static int run(int argc, char** argv) {
   processSettings(argc, argv);
   bool exact = false, fast = false;
-  std::string model, sequence, fasta, bundle, home, out = "plm", layerArg;
+  std::string model, input, sequence, fasta, bundle, home, out = "plm", layerArg;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--help" || a == "-h") { fputs(USAGE, stdout); return 0; }
     if (!a.find("--model=")) model = a.substr(8);
+    else if (!a.find("--input=")) input = a.substr(8);
     else if (!a.find("--sequence=")) sequence = a.substr(11);
     else if (!a.find("--fasta=")) fasta = a.substr(8);
     else if (!a.find("--layer=")) layerArg = a.substr(8);
@@ -82,6 +86,17 @@ static int run(int argc, char** argv) {
   const bool esm2Model = model == "esm2-3b";
   const bool small = model == "esmc-300m", medium = model == "esmc-600m";
   if (!home.empty() && !bundle.empty()) throw std::runtime_error("--weights= names the weights, --weights-dir= where they are fetched: give one");
+  if (model == "esm3-small") {
+    if (!fasta.empty() || !layerArg.empty() || sequence.empty() == input.empty() || (fast && exact) || out.empty())
+      throw std::runtime_error(std::string("ESM3 requires one sequence or JSON input and exports the final layer only\n") + USAGE);
+    if (bundle.empty()) {
+      bundle = (home.empty() ? lf::fetch::home() : home) + "/af3am-esm3";
+      if (!lf::fetch::exists(bundle + "/esm3.bin.zst"))
+        throw std::runtime_error("install esm3.bin.zst in " + bundle + " or pass --weights=DIR (see plm/README.md)");
+    }
+    return esm3forward::embeddings(sequence, input, bundle, out, !exact);
+  }
+  if (!input.empty()) throw std::runtime_error("--input requires esm3-small");
   if ((!esm2Model && !small && !medium && model != "esmc-6b") || sequence.empty() == fasta.empty() || out.empty() ||
       (fast && exact))
     throw std::runtime_error(std::string("--model and one of --sequence or --fasta are required\n") + USAGE);
