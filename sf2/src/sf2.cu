@@ -15,17 +15,20 @@ int run(int argc, char** argv) {
     fs::path dir, out;
     vector<fs::path> jobs;
     int steps=200, samples=5, seed=42;
-    bool trace=false, tf32=false;
+    bool trace=false, tf32=false, bf16=false, graph=false, denseAttention=false;
     for (int i=1; i<argc; ++i) {
         string a=argv[i];
         if (a=="--help") {
             std::cout << "cf-sf2 --weights-dir=DIR --job=DIR [--job=DIR ...] --out=DIR\n"
-                         "       [--steps=200] [--seed=42] [--samples=5] [--tf32] [--trace]\n"
+                         "       [--steps=200] [--seed=42] [--samples=5] [--tf32 | --bf16 [--fp32-attention]] [--graph] [--trace]\n"
                          "Prepared SimpleFold2 jobs, one mmCIF per consecutive seed. Research only.\n";
             return 0;
         }
         if (a=="--trace") trace=true;
         else if (a=="--tf32") tf32=true;
+        else if (a=="--bf16") bf16=true;
+        else if (a=="--graph") graph=true;
+        else if (a=="--fp32-attention") denseAttention=true;
         else if (a.find("--job=")==0) jobs.emplace_back(a.substr(6));
         else if (a.find("--out=")==0) out=a.substr(6);
         else if (a.find("--weights-dir=")==0) dir=a.substr(14);
@@ -35,6 +38,8 @@ int run(int argc, char** argv) {
         else throw std::runtime_error("Unknown argument "+a);
     }
     check(!dir.empty() && !jobs.empty() && !out.empty(), "Require --weights-dir, --job and --out. See --help");
+    check(!(tf32 && bf16),"--bf16 and --tf32 are mutually exclusive");
+    check(!denseAttention || bf16,"--fp32-attention requires --bf16");
     cudaMemPool_t pool;
     gpu(cudaDeviceGetDefaultMemPool(&pool,0));
     uint64_t limit=UINT64_MAX;
@@ -42,6 +47,8 @@ int run(int argc, char** argv) {
     Net net(tf32);
     net.weights(dir);
     net.validate();
+    net.tensorAttention=bf16 && !denseAttention;
+    if (bf16) net.prepareBf16();
     for (auto path : jobs) {
         if (path.filename().empty()) path=path.parent_path();
         string name=path.filename().string();
@@ -61,24 +68,28 @@ int run(int argc, char** argv) {
         auto dest=out/name;
         check(!fs::exists(dest),"Output exists: "+dest.string());
         std::unique_ptr<Job> job;
+        std::unique_ptr<VelocityGraph> replay;
         auto start=std::chrono::steady_clock::now();
         for (int i=0; i<samples; ++i) {
             string s=std::to_string(seed+i);
             string suffix=seeds.a.empty() ? "" : "_"+s;
             if (!job || !suffix.empty()) {
+                replay.reset();
                 job.reset();
+                if (graph) replay=std::make_unique<VelocityGraph>();
                 job=std::make_unique<Job>(net,path/("features"+suffix+".safetensors"));
                 check(natural(field(info,"atoms"))==job->n && natural(field(info,"tokens"))==job->t,
                       "Mismatched job metadata");
             }
             auto folder=dest/("seed_"+s);
             check(fs::create_directories(folder),"Cannot create seed directory");
-            auto coords=sample(*job,steps,seed+i,trace ? folder : fs::path{});
+            auto coords=sample(*job,steps,seed+i,trace ? folder : fs::path{},replay.get());
             writePose(folder/(name+"_seed_"+s+"_sample_0.cif"),tmpl,coords);
         }
         auto elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
         std::cout << name << "  atoms=" << job->n << " tokens=" << job->t << " samples=" << samples
-                  << " seed=" << seed << " steps=" << steps << " precision=" << (tf32 ? "tf32" : "fp32")
+                  << " seed=" << seed << " steps=" << steps << " precision=" << (bf16 ? "bf16" : tf32 ? "tf32" : "fp32") << " graph=" << graph
+                  << " attention=" << (net.tensorAttention ? "bf16" : "fp32")
                   << " seconds=" << elapsed << std::endl;
     }
     return 0;

@@ -47,8 +47,29 @@ def reference(model, sampler, batch, seed):
     return first, xyz[0].cpu().numpy()
 
 
+def check_bf16(args, root):
+    # Compare replay against exactly the same arithmetic, independently of
+    # the strict FP32 gate. Use separate processes to exercise cold capture.
+    command = [str(args.binary.resolve()), f"--weights-dir={args.weights_dir}", "--bf16",
+               f"--seed={args.seed}", f"--steps={args.steps}", f"--samples={args.samples}"]
+    jobs = [f"--job={job}" for job in args.jobs]
+    for extra in ([], ["--fp32-attention"]):
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            eager, graph = Path(tmp) / "eager", Path(tmp) / "graph"
+            subprocess.run(command + extra + [f"--out={eager}"] + jobs, check=True)
+            subprocess.run(command + extra + [f"--out={graph}", "--graph"] + jobs[::-1], check=True)
+            for job in args.jobs:
+                for seed in range(args.seed, args.seed + args.samples):
+                    rel = Path(job.name) / f"seed_{seed}" / f"{job.name}_seed_{seed}_sample_0.cif"
+                    read_pose(eager / rel, job / "template.cif")
+                    if (eager / rel).read_bytes() != (graph / rel).read_bytes():
+                        raise RuntimeError(f"Graph changed {rel}")
+
+
 def main(args):
     with tempfile.TemporaryDirectory() as tmp:
+        if args.check_bf16:
+            check_bf16(args, tmp)
         command = [str(args.binary.resolve()), f"--weights-dir={args.weights_dir}", f"--out={tmp}",
                    f"--seed={args.seed}", f"--steps={args.steps}", f"--samples={args.samples}", "--trace"]
         subprocess.run(command + [f"--job={job}" for job in args.jobs], check=True)
@@ -104,6 +125,8 @@ if __name__ == "__main__":
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--samples", type=int, default=1)
+    parser.add_argument("--check-bf16", action="store_true",
+                        help="Also verify both BF16 attention modes against their eager runs")
     parser.add_argument("--attention", choices=("sdpa", "flex"), default="sdpa")
     parser.add_argument("--max-rmsd", type=float, default=0.01, help="Unaligned overall and ligand RMSD limits in Angstrom")
     main(parser.parse_args())

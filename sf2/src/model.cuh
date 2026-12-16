@@ -4,13 +4,13 @@
 
 namespace sf2 {
 __global__ void fourierK(float* out, int stride, const float* xyz, const float* rep,
-                         const float* freq, int n, float time) {
+                         const float* freq, int n, float time, const float* clock=nullptr) {
     int i=blockIdx.x*256+threadIdx.x;
     if (i>=n) return;
     int axis=i/128, band=i%128;
     int row=xyz ? axis/3 : 0;
     int src=rep ? int(rep[row]) : row;
-    float a=(xyz ? xyz[3*src+axis%3] : time)*freq[band];
+    float a=(xyz ? xyz[3*src+axis%3] : (clock ? *clock : time))*freq[band];
     float* dst=out+row*stride+(axis%3)*256+band;
     dst[0]=sinf(a);
     dst[128]=cosf(a);
@@ -72,9 +72,9 @@ struct Job : Tensors {
         encoding.shape(t,d);
     }
 
-    Matrix velocity(const Matrix& y, float time, const Matrix& self) {
+    Matrix velocity(const Matrix& y, float time, const Matrix& self, const float* clock=nullptr) {
         Matrix tf(1,256);
-        fourierK<<<1,256>>>(tf.p(),256,nullptr,nullptr,net.ptr("time_embedder.freqs",128),128,time);
+        fourierK<<<1,256>>>(tf.p(),256,nullptr,nullptr,net.ptr("time_embedder.freqs",128),128,time,clock);
         auto c=net.norm(net.linear(tf,"time_embedder.mlp.0"),"time_embedder.mlp.1");
         add(c,length);
         auto freq=net.ptr("coord_embedder.freqs",128);

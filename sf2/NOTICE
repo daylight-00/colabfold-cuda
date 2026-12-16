@@ -9,8 +9,9 @@ their respective terms. No trained weights are included.
 Changes in this derivative
 - Split Apple preprocessing and PLM inference from coordinate sampling.
 - Added optional host staging of the ESM-C transformer blocks.
-- Implemented the structure network, local attention and sampler in CUDA
-  with FP32 weights and optional TF32 matrix multiplication.
+- Implemented the structure network, local attention and sampler in CUDA.
+- Added optional TF32, mixed BF16 projections and attention, CUDA Graph replay
+  and a shared MSA context across independent pose draws.
 - Added support for multiple prepared jobs and omitted confidence scoring.
 
 The sampler follows the Apple implementation derived from Protenix.

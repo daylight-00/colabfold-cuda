@@ -152,22 +152,24 @@ def prepare(args):
         cif_template(data["atom_array"], out / "template.cif")
         with torch.autocast("cuda", enabled=False, cache_enabled=False):
             esmc = pred._plm(pred.esmc, base)
-        # A supplied MSA changes E1 conditioning by seed. Never broadcast it.
-        seeds = range(args.seed, args.seed + args.samples) if msas else [args.seed]
+        # In the speed protocol one E1 context serves all diffusion draws.
+        per_pose = bool(msas) and not args.shared_msa
+        seeds = range(args.seed, args.seed + args.samples) if per_pose else [args.seed]
         for seed in seeds:
             inputs = sample_msa_inputs(base, msas, np.random.default_rng(seed), n_msa=pred.n_msa,
                                        max_msa_seqlen=pred.max_msa_seqlen,
                                        max_context_tokens=pred.max_context_tokens, tokenizer=pred.tokenizer)
             batch = model.processor.preprocess_inference({**base, **inputs}, {pred.esmc_idx: esmc})
             arch._combine_esm_layers(batch)
-            suffix = f"_{seed}" if msas else ""
+            suffix = f"_{seed}" if per_pose else ""
             save(pack(arch, batch), out / f"features{suffix}.safetensors")
             if args.gate:
                 # The independent reference consumes the original, unpacked Apple features.
                 save_file({k: v.contiguous().cpu() for k, v in batch.items()
                            if torch.is_tensor(v)}, str(out / f"reference{suffix}.safetensors"))
         info = dict(model=model_name, msa_mode=args.msa_mode, msa_sources=sources,
-                    seeds=list(seeds) if msas else [], atoms=len(data["atom_array"]),
+                    seeds=list(seeds) if per_pose else [], atoms=len(data["atom_array"]),
+                    shared_msa_seed=args.seed if msas and args.shared_msa else None,
                     tokens=len(base["restype"]))
         (out / "job.json").write_text(json.dumps(info, indent=2) + "\n")
         print(out, flush=True)
@@ -180,6 +182,8 @@ if __name__ == "__main__":
         parser.add_argument("--" + arg, type=Path, required=True)
     parser.add_argument("--stream-esmc", action="store_true", help="Stage one ESM-C block at a time")
     parser.add_argument("--msa-mode", choices=("single", "provided", "auto"), default="single")
+    parser.add_argument("--shared-msa", action="store_true",
+                        help="Sample one MSA context at --seed for all pose draws")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--gate", action="store_true", help="Also export unpacked reference features")

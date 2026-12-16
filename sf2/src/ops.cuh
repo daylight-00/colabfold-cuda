@@ -1,7 +1,8 @@
 // SimpleFold2 structure layers. Adapted from Apple SimpleFold2, see LICENSE.apple.
-// Single structure, unpadded. All states and weights stay in FP32.
+// Single structure, unpadded. Optional BF16 GEMM operands, FP32 accumulation and states.
 #pragma once
 #include "io.cuh"
+#include "attention.cuh"
 
 namespace sf2 {
 __device__ float warpSum(float v) {
@@ -103,7 +104,51 @@ __global__ void attentionK(const float* qkv, float* out, int n, int d, bool loca
     }
 }
 
+// Pad the input dimension of the atom and residue projections for Tensor Cores.
+// Only the GEMM inputs are reduced. Bias, LayerNorm, residuals and the sampler
+// stay in FP32. The original safetensors are never modified.
+__global__ void packK(__nv_bfloat16* dst, const float* src, int n, int d, int pitch) {
+    int i=blockIdx.x*256+threadIdx.x;
+    if (i>=n) return;
+    if (d==pitch) {
+        dst[i]=__float2bfloat16_rn(src[i]);
+        return;
+    }
+    int j=i%pitch;
+    dst[i]=__float2bfloat16_rn(j<d ? src[(i/pitch)*d+j] : 0.f);
+}
+struct Packed {
+    int pitch;
+    std::shared_ptr<__nv_bfloat16> data;
+    explicit Packed(const Matrix& m) : pitch((m.cols+7)/8*8) {
+        check(int64_t(m.rows)*pitch<=INT_MAX-256,"Oversized BF16 matrix");
+        int n=m.rows*pitch;
+        __nv_bfloat16* p;
+        gpu(cudaMallocAsync(&p,n*sizeof(*p),cudaStreamPerThread));
+        data.reset(p,[](__nv_bfloat16* q){ cudaFreeAsync(q,cudaStreamPerThread); });
+        packK<<<blocks(n),256>>>(p,m.p(),n,m.cols,pitch);
+    }
+};
+
 struct Net : Tensors {
+    bool tensorAttention=false;
+    std::map<string,Packed> packed;
+    void prepareBf16() {
+        cudaDeviceProp prop;
+        gpu(cudaGetDeviceProperties(&prop,0));
+        check(prop.major>=8,"--bf16 requires compute capability 8.0 or later");
+        if (tensorAttention) {
+            cudaFuncAttributes attr;
+            gpu(cudaFuncGetAttributes(&attr,attentionBF));
+            check(attr.ptxVersion>=80,"BF16 attention needs a build targeting sm_80 or later");
+        }
+        for (auto& [name,w] : items) {
+            if (w.rows==1 || w.cols==1 || name=="velocity_module.linear.weight") continue;
+            if (name.size()<7 || name.substr(name.size()-7)!=".weight") continue;
+            packed.emplace(name,Packed(w));
+            w.data.reset();  // retain dimensions for shape validation
+        }
+    }
     cublasHandle_t handle;
     explicit Net(bool tf32) {
         blas(cublasCreate(&handle));
@@ -137,8 +182,16 @@ struct Net : Tensors {
         check(w.cols==x.cols, "Input dimension mismatch at "+key);
         Matrix y(x.rows,w.rows);
         float one=1, zero=0;
-        blas(cublasSgemm(handle,CUBLAS_OP_T,CUBLAS_OP_N,w.rows,x.rows,x.cols,
-                         &one,w.p(),x.cols,x.p(),x.cols,&zero,y.p(),w.rows));
+        if (w.p()) {
+            blas(cublasSgemm(handle,CUBLAS_OP_T,CUBLAS_OP_N,w.rows,x.rows,x.cols,
+                             &one,w.p(),x.cols,x.p(),x.cols,&zero,y.p(),w.rows));
+        } else {
+            auto& b=packed.at(key+".weight");
+            Packed a(x);
+            blas(cublasGemmEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,w.rows,x.rows,b.pitch,
+                              &one,b.data.get(),CUDA_R_16BF,b.pitch,a.data.get(),CUDA_R_16BF,a.pitch,
+                              &zero,y.p(),CUDA_R_32F,w.rows,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+        }
         if (has(key+".bias"))
             biasK<<<blocks(y.size()),256>>>(y.p(),ptr(key+".bias",y.cols),y.size(),y.cols);
         return y;
@@ -162,7 +215,11 @@ struct Net : Tensors {
         Matrix out(n,d);
         rotateK<<<dim3(n*(d/64),2),32>>>(qkv.p(),rope.p(),ptr(key+".q_norm.scale",64),
                                           ptr(key+".k_norm.scale",64),d/64);
-        attentionK<<<dim3(n,d/64),256,(local ? 128 : n)*sizeof(float)>>>(qkv.p(),out.p(),n,d,local);
+        if (tensorAttention) {
+            attentionBF<<<dim3((n+31)/32,d/64),64>>>(qkv.p(),out.p(),n,d,local);
+        } else {
+            attentionK<<<dim3(n,d/64),256,(local ? 128 : n)*sizeof(float)>>>(qkv.p(),out.p(),n,d,local);
+        }
         return linear(out,key+".proj");
     }
     Matrix trunk(Matrix x, const string& name, const Matrix& rope, const Matrix& cond={}) const {

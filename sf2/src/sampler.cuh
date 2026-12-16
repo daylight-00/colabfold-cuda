@@ -53,7 +53,51 @@ void dump(const fs::path& file, const Matrix& m) {
     out.close();
     check(out.good(),"Cannot write "+file.string());
 }
-Matrix sample(Job& job, int steps, uint64_t seed, const fs::path& trace) {
+__global__ void clockK(float* clock, float time) { *clock=time; }
+
+// One graph per prepared input. Noise and the Euler update stay outside
+// capture. Step zero has no self-conditioning and runs eagerly every pose.
+struct VelocityGraph {
+    Matrix y, self, out, clock;
+    cudaGraphExec_t exec=nullptr;
+    VelocityGraph()=default;
+    VelocityGraph(const VelocityGraph&)=delete;
+    VelocityGraph& operator=(const VelocityGraph&)=delete;
+    ~VelocityGraph() { if (exec) cudaGraphExecDestroy(exec); }
+
+    void capture(Job& job) {
+        y=Matrix(job.n,3);
+        self=Matrix(job.n,3);
+        out=Matrix(job.n,3);
+        clock=Matrix(1,1);
+        cudaGraph_t graph=nullptr;
+        auto stream=cudaStreamPerThread;
+        gpu(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
+        try {
+            auto v=job.velocity(y,0,self,clock.p());
+            gpu(cudaMemcpyAsync(out.p(),v.p(),v.bytes(),cudaMemcpyDeviceToDevice,stream));
+        } catch (...) {
+            cudaStreamEndCapture(stream,&graph);
+            if (graph) cudaGraphDestroy(graph);
+            throw;
+        }
+        gpu(cudaStreamEndCapture(stream,&graph));
+        auto status=cudaGraphInstantiate(&exec,graph,0);
+        cudaGraphDestroy(graph);
+        gpu(status);
+    }
+    Matrix run(Job& job, const Matrix& input, float time, const Matrix& prev) {
+        if (!exec) capture(job);
+        auto stream=cudaStreamPerThread;
+        gpu(cudaMemcpyAsync(y.p(),input.p(),y.bytes(),cudaMemcpyDeviceToDevice,stream));
+        gpu(cudaMemcpyAsync(self.p(),prev.p(),self.bytes(),cudaMemcpyDeviceToDevice,stream));
+        clockK<<<1,1>>>(clock.p(),time);
+        gpu(cudaGraphLaunch(exec,stream));
+        return out;
+    }
+};
+
+Matrix sample(Job& job, int steps, uint64_t seed, const fs::path& trace, VelocityGraph* replay) {
     auto sigma=[steps](int i)->float {
         double hi=std::pow(160.,1./7), lo=std::pow(.0004,1./7);
         return i==steps ? 0.f : float(std::pow(hi+(double(i)/steps)*(lo-hi),7));
@@ -75,7 +119,7 @@ Matrix sample(Job& job, int steps, uint64_t seed, const fs::path& trace) {
         gaussianK<<<grid,256>>>(noise.p(),size,seed,skip*(i+1));
         Matrix y(n,3);
         noiseK<<<blocks(size),256>>>(x.p(),y.p(),noise.p(),size,scale,t);
-        auto v=job.velocity(y,t,self);
+        auto v=(replay && i) ? replay->run(job,y,t,self) : job.velocity(y,t,self);
         if (!trace.empty() && i==0) {
             dump(trace/"input.f32",y);
             dump(trace/"velocity.f32",v);
