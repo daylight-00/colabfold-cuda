@@ -37,6 +37,10 @@ record's rows in file order, `example_offsets.npy` (int64) each record's first r
 `example_ids.txt` each record's name (its header's first word); each record's rows are exactly what `--sequence`
 gives for it alone. Every record is checked before any weights are fetched.
 
+For long runs of consecutive equal-length ESM-C FASTA records, `--graph` captures the tower on the second record and replays it until the length changes.
+Records stay in file order and run one at a time. Capture overhead can outweigh the savings on short runs.
+Check eager parity with `python plm/test_replay.py /path/to/esmc_300m`.
+
 `--layer=K` picks the state after K blocks: 0 the embedding, the last (the default) after the final LayerNorm, a
 negative K counted back from it (`-1` the last, `-2` the last block's before the LayerNorm). The intermediate states
 are the raw residual stream, numbered as the `esm` package's `hidden_states[K]` and Hugging Face's for ESM2. No block

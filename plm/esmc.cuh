@@ -516,10 +516,10 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
 // below layers stops the tower once that state is handed over (cf-plm --layer: no block past it is run)
 inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::function<void(int, const float*)>& onState,
                       float* shimXn = nullptr, const float* shimScale = nullptr, const float* shimOffset = nullptr,
-                      int lastState = -1) {
+                      int lastState = -1, bool singleChain = false) {
   size_t R = e.rows; int C = e.model;
-  ESMC_ONE_CHAIN = false;
-  {
+  ESMC_ONE_CHAIN = singleChain;
+  if (!singleChain) {
     cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
     if (capturing == cudaStreamCaptureStatusNone && R > 0) {
       std::vector<int> h(R);
