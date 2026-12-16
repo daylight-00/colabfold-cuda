@@ -1,8 +1,8 @@
-# SimpleFold2 coordinates on CUDA
+# SimpleFold2 on CUDA
 
 **Profluent-E1** and **ESM-C 6B** run inside `cf-sf2` from local safetensors. A standard protein sequence goes directly to mmCIF in one C++/CUDA process, with no Python, PyTorch, MSA search or network access. The default generates five poses at seeds 42–46, with 200 steps per pose.
 
-The CUDA sampler has generated coordinates with the **155M, 410M, 850M and 3B** checkpoints. The [numerical checks](../dev/sf2.md) describe the specific models and modes tested against Apple. Use the structures as inputs to a separate coordinate-based scorer such as CORE-N5. The port has no confidence model, PAE, ipTM or ranking. B-factors are zero. [Apple's optional confidence model](https://github.com/apple-aiml-research/ml-simplefold#confidence-scores) scores finished structures separately and has been evaluated only on 3B predictions.
+The CUDA sampler has generated coordinates with the **155M, 410M, 850M and 3B** checkpoints. The [numerical checks](../dev/sf2.md) describe the specific models and modes tested against Apple. Native jobs can also score each pose using [Apple's separate confidence model](https://github.com/apple-aiml-research/ml-simplefold#confidence-scores). Apple evaluated confidence on 3B predictions only.
 
 ## Local inputs
 
@@ -32,11 +32,40 @@ The first file is `work/poses-native/sequence/seed_42/sequence_seed_42_sample_0.
 
 - Use `:` between protein chains. Plain FASTA files use one chain per record and accept colon-separated chains. A file represents one complex. Native proteins accept the 20 standard amino acids. Typed Apple FASTA, modifications, explicit MSAs, covalent links and nucleic acids require the reference path.
 - An Apple query JSON file may contain one named query with protein chains followed by optional ligand chains. Use `chain_ids` and `sequence` for proteins. For each ligand, give one chain ID and either `smiles` or one `ccd_codes` identifier with a local `--ccd-dir=DIR` containing `CODE.cif`. Repeated CCD codes are unsupported.
-- **Experimental ligand inputs.** Native chemistry uses colabfold-cpp. SMILES atom order, reference geometry, stereochemistry and graph eigenvectors can differ from Apple's preprocessing. Use the prepared path for strict comparisons. The [validation notes](../dev/sf2.md#ligand-input-parity) give the measured differences.
-- For comparisons with a known Apple atom order, `--ligand-lapack=/absolute/path/to/liblapacke.so` selects a trusted LP64 library exporting `LAPACKE_ssygvd`. This preserves the supplied atom order. A different order or library build can yield a different eigenbasis and increase coordinate differences. The default remains Jacobi.
+- Native ligands remain experimental. For CCD components supply local ideal coordinates. For SMILES the default uses colabfold-cpp. See [ligand compatibility](#ligand-compatibility) for optional native RDKit and LAPACK support.
 - The structure model defaults to FP32. Its optional `--bf16` mode packs projections as weights load. Native PLM projections always use BF16 inputs and FP32 accumulation, including with the FP32 structure model. The native path reads the original PLM shards, independently of the INT8 packs used by `cf-ef2`.
 - `--plm-cache=host` retains about 13 GiB of projection weights in host memory between jobs. `none` rereads projections for each distinct chain, and `device` keeps them on the GPU in addition to the structure model and activations. The device option requires substantially more than 12 GiB of VRAM. Caches contain weights only. Identical chains within one complex share the same sequence features.
 - `input_seconds` includes native parsing, chemistry, both PLMs and feature packing. `seconds` includes that time, folding and mmCIF output. `process_seconds` includes startup and shared loading from entry to the end of the last job. Use an external wall timer for teardown. External scoring is excluded. Prepared directories report zero native preparation time and require separate accounting for preprocessing.
+
+## Ligand compatibility
+
+For a known CCD component, use the same dictionary version and explicit `ccd_codes` as the Apple reference. SF2 preserves the heavy-atom order and ideal coordinates in the supplied component file. Use `--ligand-rdkit` to assign stereo labels from the 3D component. For a non-CCD SMILES, this plugin parses canonical isomeric SMILES, checks specified stereocentres and generates a seeded reference conformer. It does not search the CCD. Apple can resolve a SMILES to a CCD code, so confirm which input Apple used before comparing.
+
+Both options load native libraries by absolute path. Use only trusted local libraries. The plugin build below uses a prefix with RDKit 2025.03.6 development headers, Boost and Eigen. `LAPACKE` is an LP64 library exporting `LAPACKE_ssygvd` or `scipy_LAPACKE_ssygvd`. For numerical comparisons use the same build as the reference. Neither plugin needs a Python interpreter at inference time.
+
+```bash
+bash sf2/build_rdkit.sh "$RDKIT_PREFIX" "$PWD/sf2-rdkit.so"
+./cf-sf2 --weights-dir="$SF2" --e1="$E1" --esmc="$ESMC" \
+  --ligand-rdkit="$PWD/sf2-rdkit.so" --ligand-lapack="$LAPACKE" \
+  --job="$APPLE/examples/protein_smiles_ligand.json" --out=work/ligand-native
+```
+
+Jacobi remains the default eigensolver. A different atom order or LAPACK build can change the graph eigenvectors. The [public examples](../dev/sf2.md#public-ligand-comparisons) quantify these effects. Use prepared features if the ligand cannot be represented by the native path.
+
+## Optional confidence
+
+Set `CONFIDENCE` to the original [Apple SimpleFold2-Confidence directory](https://huggingface.co/apple/simplefold2_confidence) with export metadata, shard index, three live trunk shards and `confidence.safetensors`. Keep the structure checkpoint in `SF2`. The following example runs with BF16 projection operands and an FP32 confidence head.
+
+```bash
+./cf-sf2 --weights-dir="$SF2" --e1="$E1" --esmc="$ESMC" --bf16 \
+  --confidence-dir="$CONFIDENCE" --write-pae \
+  --job="$APPLE/examples/monomer_ubiquitin.json" --out=work/scored
+```
+
+- Per seed, the mmCIF B-factor column contains per-atom pLDDT. `*_confidences.json` includes pTM, ipTM where defined, chain scores, ligand ipTM for eligible ligands, interface summaries and ranking terms. `ranking_scores.csv` sorts poses within a query. An unscored run writes zero B-factors.
+- `--write-pae` adds `*_pae.npz` with `pae`, `pde`, `token_chain_ids` and `token_res_ids`. Arrays use uncompressed ZIP storage. No ipSAE2 score is computed.
+- Scoring requires native inputs. Prepared jobs contain only the structure model's PLM mixture. The executable accumulates both learned mixtures in a single pass, holds confidence mixtures and sampled coordinates in host memory across jobs, then releases structure weights before loading the confidence model. Long inputs also need quadratic memory for the pair representation.
+- `--bf16` packs the confidence trunk projections. Otherwise that trunk uses FP32. The head uses FP32 in both modes. The tested 12 GiB configuration uses `--bf16` with host PLM caching. `confidence_seconds` includes confidence checkpoint loading and output. `process_seconds` includes both phases. Per-query `seconds` ends before the separate scoring phase.
 
 ## Prepared inputs and reference checks
 

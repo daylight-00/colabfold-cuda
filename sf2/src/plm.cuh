@@ -186,6 +186,9 @@ struct Plm {
     Plm(const Net& net,const fs::path& dir,bool e1,const string& mode)
         :net(net),weights(dir),e1(e1),d(e1?1280:2560),
          mix(net.get(e1?"esm_combine.0":"esm_combine.1").host()),cache(mode) {
+        normalizeMix(mix,e1);
+    }
+    static void normalizeMix(vector<float>& mix,bool e1) {
         check(mix.size()==(e1?31:81),"Unexpected SF2 layer count");
         float peak=*std::max_element(mix.begin(),mix.end()),sum=0;
         for (auto& w:mix) sum+=(w=expf(w-peak));
@@ -251,7 +254,7 @@ struct Plm {
         auto z=linear(g,k+(e1?"ffn.mlp.w2.weight":"ffn.fc2_weight"),d);
         plmResidual<<<blocks(x.size()),256>>>(x.p(),z.p(),x.size(),e1);
     }
-    Matrix run(const string& seq) const {
+    Matrix run(const string& seq,const Tensors* secondary=nullptr,vector<float>* saved=nullptr) const {
         static const string alphabet="ACDEFGHIKLMNPQRSTVWY";
         static const int eids[]={8,10,11,12,13,14,15,16,18,19,20,21,23,24,25,26,27,29,30,32};
         static const int cids[]={5,23,13,9,18,6,21,12,15,4,20,17,14,16,10,8,11,7,22,19};
@@ -274,10 +277,21 @@ struct Plm {
         }
         gpu(cudaMemcpy(x.p(),embeds.data(),x.bytes(),cudaMemcpyHostToDevice));
         gpu(cudaMemsetAsync(out.p(),0,out.bytes(),cudaStreamPerThread));
+        Matrix aux;
+        vector<float> extra;
+        if (secondary) {
+            check(saved,"Missing confidence PLM destination");
+            extra=secondary->get(e1?"esm_combine.0":"esm_combine.1").host();
+            normalizeMix(extra,e1);
+            aux=Matrix(out.rows,d);
+            gpu(cudaMemsetAsync(aux.p(),0,aux.bytes(),cudaStreamPerThread));
+        }
         // E1 includes its input embedding. ESM-C starts at block 1 and
         // contributes the last block both before and after the final norm.
         auto add=[&](int j) {
             plmMix<<<blocks(out.size()),256>>>(out.p(),x.p()+(e1?2:1)*d,out.size(),mix[j]);
+            if (secondary)
+                plmMix<<<blocks(aux.size()),256>>>(aux.p(),x.p()+(e1?2:1)*d,aux.size(),extra[j]);
         };
         if (e1) add(0);
         int layers=e1?30:80;
@@ -288,6 +302,10 @@ struct Plm {
         x=norm(x,e1?"model.norm.weight":"esmc.transformer.norm.weight");
         add(layers);
         plmNorm<<<out.rows,256>>>(out.p(),out.p(),d,d,nullptr,nullptr,true,e1,1.1920929e-7f);
+        if (secondary) {
+            plmNorm<<<aux.rows,256>>>(aux.p(),aux.p(),d,d,nullptr,nullptr,true,e1,1.1920929e-7f);
+            *saved=aux.host();
+        }
         gpu(cudaGetLastError());
         return out;
     }

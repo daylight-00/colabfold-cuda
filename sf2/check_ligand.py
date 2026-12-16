@@ -106,12 +106,29 @@ def check(args, root):
         f"--job={args.example}",
         f"--out={root}/out",
     ]
+    if args.rdkit:
+        cmd.append(f"--ligand-rdkit={args.rdkit.resolve()}")
     subprocess.run(cmd, check=True, env={**os.environ, "PATH": "", "PYTHONPATH": ""})
     out = root / "out"
     actual = np.fromfile(out / "ordered/token.f32", np.float32).reshape(reference.shape)
     modes = (slice(-13, None), slice(3877, 4133))
     delta = np.max(np.abs(actual[modes] - reference[modes]))
     print("Maximum absolute spectral feature difference", delta)
+    if args.rdkit:
+        raw = canonical
+        features = load_file(ref / "features.safetensors")
+        for key in ("atom", "atom_rope", "token", "token_rope"):
+            ref_values = features[key]
+            native = np.fromfile(
+                out / "cdk2_smiles_ligand" / (key + ".f32"), np.float32
+            ).reshape(ref_values.shape)
+            other = np.fromfile(out / "ordered" / (key + ".f32"), np.float32).reshape(
+                ref_values.shape
+            )
+            np.testing.assert_allclose(
+                native[-13:], ref_values[-13:], atol=1e-4, rtol=0
+            )
+            np.testing.assert_array_equal(native[-13:], other[-13:])
     report(out / "cdk2_smiles_ligand", out / "prepared", raw, canonical)
     report(out / "ordered", out / "prepared", canonical, canonical)
     require(
@@ -124,6 +141,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("weights-dir", "e1", "esmc", "lapack", "example", "prepared"):
         parser.add_argument("--" + key, type=Path, required=True)
+    parser.add_argument("--rdkit", type=Path)
     parser.add_argument("--binary", type=Path, default=Path("./cf-sf2"))
     with tempfile.TemporaryDirectory() as tmp:
         check(parser.parse_args(), Path(tmp))

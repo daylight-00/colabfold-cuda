@@ -113,10 +113,10 @@ struct Query {
             if (kind=="ligand") {
                 auto& id=ids.isArray() && ids.a.size()==1 ? ids.a[0].s : ids.s;
                 if (auto smi=chain.get("smiles"))
-                    q.addLigand(Ligand::smiles(id,smi->s,q.ligands.size()+1),solver);
+                    q.addLigand(Ligand::smiles(id,smi->s,q.ligands.size()+1,solver),solver);
                 else {
                     auto& code=field(chain,"ccd_codes");
-                    q.addLigand(Ligand::ccd(id,code.isArray() && code.a.size()==1?code.a[0].s:code.s,ccd),solver);
+                    q.addLigand(Ligand::ccd(id,code.isArray() && code.a.size()==1?code.a[0].s:code.s,ccd,solver),solver);
                 }
                 continue;
             }
@@ -152,15 +152,27 @@ void fourier(float* out,const vector<float>& freqs,float x) {
     }
 }
 
+// The structure and confidence trunks learn distinct mixtures of the same PLM layers.
+struct ScoreInput {
+    std::map<string,vector<float>> e1,esmc;
+    vector<vector<float>> poses;
+};
+
 struct NativeInput {
     Plm e1, esmc;
     NativeInput(const Net& net,const fs::path& a,const fs::path& b,const string& mode)
         :e1(net,a,true,mode),esmc(net,b,false,mode) {}
-    Tensors make(const Query& query,string& tmpl) const {
+    Tensors make(const Query& query,string& tmpl,const Tensors* mix=nullptr,ScoreInput* score=nullptr) const {
+        return features(query,tmpl,e1.net,[&](bool first,const string& seq) {
+            auto& model=first?e1:esmc;
+            return model.run(seq,mix,score?&(first?score->e1:score->esmc)[seq]:nullptr).host();
+        });
+    }
+    template<class States>
+    static Tensors features(const Query& query,string& tmpl,const Net& net,States states) {
         int n=0,t=query.tokens;
         for (auto& chain:query.chains) for (char aa:chain.seq) n+=residue(aa).atoms.size();
         for (auto& lig:query.ligands) n+=lig.mol.atoms.size();
-        auto& net=e1.net;
         auto atomBase=net.get("atom_encoder.blocks.0.attn.pos_embedder.bases").host();
         auto tokenBase=net.get("flow_trunk.blocks.0.attn.pos_embedder.bases").host();
         auto freq=net.get("coord_embedder.freqs").host(),idxFreq=net.get("index_embedder.freqs").host();
@@ -239,20 +251,21 @@ struct NativeInput {
                 for (int i=0;i<pos;++i)
                     std::copy_n(token.data()+4137*(first[entity]+i)+37,3840,token.data()+4137*(start+i)+37);
             } else {
-                auto put=[&](const Plm& model,int offset) {
-                    auto states=model.run(chain.seq).host();
+                auto put=[&](bool first,int offset,int width) {
+                    auto&& rows=states(first,chain.seq);
+                    check(rows.size()==size_t(width)*pos,"Invalid PLM mix size");
                     for (int i=0;i<pos;++i)
-                        std::copy_n(states.data()+model.d*i,model.d,token.data()+4137*(start+i)+offset);
+                        std::copy_n(rows.data()+width*i,width,token.data()+4137*(start+i)+offset);
                 };
-                put(e1,37);
-                put(esmc,37+1280);
+                put(true,37,1280);
+                put(false,37+1280,2560);
             }
             ++asym;
         }
         int space=it, entity=entities.size();
         for (auto& lig:query.ligands) {
             auto& mol=lig.mol;
-            int size=mol.atoms.size();
+            int size=mol.atoms.size(),resId=mol.smiles?0:1;
             for (int i=0;i<size;++i) {
                 auto& a=mol.atoms[i];
                 float* res=token.data()+4137*it;
@@ -263,7 +276,7 @@ struct NativeInput {
                 float xyz[]={float(a.x)/5.f,float(a.y)/5.f,float(a.z)/5.f};
                 appendAtom(space,xyz,a.name,a.element,a.charge,true);
                 cif << "HETATM " << lf::upper(lf::elementSymbols().at(a.element-1)) << " " << a.name
-                    << " . " << mol.code << " " << lig.id << " " << entity+1 << " 0 . 0 " << mol.code
+                    << " . " << mol.code << " " << lig.id << " " << entity+1 << " " << resId << " . " << resId << " " << mol.code
                     << " " << lig.id << " " << a.name << " " << ia << " 0 1 ? @CFXYZ@ @CFXYZ@ @CFXYZ@ 1\n";
                 ++it;
             }

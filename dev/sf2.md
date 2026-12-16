@@ -1,4 +1,4 @@
-# SimpleFold2 coordinate port
+# SimpleFold2 CUDA validation
 
 The prepared-job boundary keeps Apple's query parsing, reference conformers, atom typing, PLM layer mixing and static Fourier and rotary features together. The CUDA binary consumes the original structure safetensors. It recomputes the time and noisy-coordinate Fourier features and conditions on the previous clean estimate at each step. The encoding trunk is independent of time. Its output is shared only within one feature file.
 
@@ -163,10 +163,57 @@ We fitted the 2,397 protein heavy atoms and measured the 13 ligand atoms without
 
 Replacing one group of Apple features at a time with its native Jacobi-path counterpart at matched atom order gave median RMSDs of 0.029 Å for the PLM mixtures, 0.308 Å for the ligand reference conformer and 1.040 Å for the ligand spectral features. These effects are not additive. The generalized graph Laplacian admits sign changes and rotations within repeated eigenspaces. Both alter the features seen by the sampler. At matched order, OpenBLAS 0.3.34 with LP64 `LAPACKE_ssygvd` reproduced the reference spectral features to a maximum absolute error of 2.4 × 10⁻⁷. The reference conformer still differs.
 
-For this example, RDKit canonical isomeric SMILES reproduced the Apple order. The native predictor does not canonicalize SMILES. The following check uses RDKit, Biotite, NumPy and safetensors with the [prepared CDK2 reference](../sf2/README.md#prepared-inputs-and-reference-checks). Set `LAPACKE` to the absolute path of a trusted LP64 library. The check reports both mapping metrics and requires the matched spectral error to be below 0.0001. This single complex does not establish a general improvement for other ligands.
+For this example, RDKit canonical isomeric SMILES reproduced the Apple order. The default SMILES parser preserves input order. The optional RDKit plugin below canonicalizes it. The following check uses RDKit, Biotite, NumPy and safetensors with the [prepared CDK2 reference](../sf2/README.md#prepared-inputs-and-reference-checks). Set `LAPACKE` to the absolute path of a trusted LP64 library. The check reports both mapping metrics and requires the matched spectral error to be below 0.0001. This single complex does not establish a general improvement for other ligands.
 
 ```bash
 python sf2/check_ligand.py --weights-dir "$SF2" --esmc "$ESMC" --e1 "$E1" \
   --example "$APPLE/examples/protein_smiles_ligand.json" \
   --prepared work/inputs/cdk2_smiles_ligand --lapack "$LAPACKE"
 ```
+
+### Public ligand comparisons
+
+These are paired input-preparation checks on an RTX 4070 Ti with SF2-155M, FP32 structure arithmetic, 200 steps and no MSA. Both sides use the same CUDA sampler. The reference uses features prepared by Apple SimpleFold2 at `79af3612`. We aligned on all protein heavy atoms and measured ligand coordinates without a ligand fit. The [seed-level results](sf2-ligand.csv) give the PDB and CCD IDs for the 12 public complexes.
+
+| Input | Pairs | Original median RMSD (Å) | Updated median RMSD (Å) | Updated maximum (Å) |
+|---|---:|---:|---:|---:|
+| Apple CDK2 SMILES, seeds 42–46 | 5 | 1.135 | 0.029 | 0.105 |
+| 12 CCD complexes, seeds 42–44 | 36 | 0.731 | 0.040 | 0.401 |
+
+The CDK2 check uses symmetry correction as above. With RDKit 2025.03.6 and the same LAPACK build as SciPy 1.17.0, the original and canonical SMILES produced identical ligand features. The two-stage embedding assigns stereochemistry before generating the reference conformer. The original standalone implementation used colabfold-cpp geometry and Jacobi.
+
+On the CCD panel, both implementations preserved the same CCD atom names and order, so we compared by atom identity without symmetry remapping. The original implementation recentered ideal coordinates and used CCD stereo tags. The revised path reads unshifted ideal coordinates, assigns stereo with RDKit and uses the LP64 `scipy_LAPACKE_ssygvd` from the reference environment. The dictionary was Biotite 1.6.0. All 36 paired RMSDs decreased. The median of the 12 within-complex medians decreased from 1.270 to 0.038 Å. The maximum absolute difference in ligand conformer features was 5.96 × 10⁻⁸. Stereo labels and the spectral features matched exactly on this panel. PLM arithmetic still differs.
+
+A library change alone can matter. A separate OpenBLAS build gave a different eigenbasis on 8OV7. Reading CCD tags without RDKit disagreed at a tertiary nitrogen on 8ASF. The results describe numerical agreement for these inputs. The 12 CCD cases do not test automatic SMILES-to-CCD resolution. Experimental pose accuracy remains a separate question.
+
+For CDK2, add `--rdkit /absolute/path/to/sf2-rdkit.so` to the preceding check. For CCD jobs, run the native queries with `--trace` and the prepared references in separate output directories with identical job names and paired seeds. The check requires matching protein and CCD atom identities.
+
+```bash
+python sf2/check_ccd.py --native "$NATIVE_OUT" --reference "$REFERENCE_OUT" \
+  --prepared "$PREPARED" --seeds 42 43 44
+```
+
+### Confidence validation
+
+The [per-pose checks](sf2-confidence.csv) cover ubiquitin, GCN4, the CDK2 SMILES example, 8WDX and 8ASF. We used 155M at seeds 42 and 43 and 3B at seed 42, with 200 steps and single-sequence inputs. Enabling confidence preserved all 15 coordinate arrays exactly. Only the 3B predictions fall within Apple's published confidence evaluation scope.
+
+The native scorer used BF16 trunk projection operands, FP32 attention in the confidence trunk and an FP32 head on an RTX 4070 Ti. The reference used Apple's PyTorch scorer on CPU with FP32 arithmetic and SDPA. Both scored the same final coordinates. The `head` rows hold the encoding and flow latents fixed. The `apple` rows use Apple-prepared PLM states with the confidence model's learned mixtures and independently recompute the trunk. The atom and pair columns give within-pose mean absolute errors. The TM columns give absolute differences. The table reports medians across poses. Ubiquitin has no ipTM.
+
+| Comparison | pLDDT (0–100) | PAE (Å) | PDE (Å) | pTM | ipTM |
+|---|---:|---:|---:|---:|---:|
+| Fixed latents | 7.25e-6 | 5.92e-7 | 1.26e-7 | 3.11e-8 | 6.13e-8 |
+| Independent PLMs and trunk | 0.0641 | 0.0256 | 0.00574 | 0.00111 | 0.00169 |
+
+The largest absolute ipTM difference was 0.00812 on the 3B CDK2 pose. This small sample cannot establish calibration or reliable ordering of near ties. The NPZ arrays loaded in NumPy, token metadata matched Apple, PDE was symmetric and the ranking CSV referenced all poses in descending score order.
+
+To reproduce the two checks, use the native example in the [guide](../sf2/README.md#optional-confidence) with `--trace --samples=1` and the same Apple query. Set `SF2` to a structure checkpoint and `CONFIDENCE` to the separate confidence weights. The following prepares an independent confidence mixture and compares the CPU scorer with the native outputs.
+
+```bash
+python sf2/prepare.py "$APPLE/examples/monomer_ubiquitin.json" --weights-dir "$SF2" \
+  --e1 "$E1" --esmc "$ESMC" --stream-esmc --msa-mode single \
+  --confidence-dir "$CONFIDENCE" --out work/score-reference
+python sf2/check_confidence.py --confidence-dir "$CONFIDENCE" \
+  --out work/scored --reference work/score-reference "$APPLE/examples/monomer_ubiquitin.json"
+```
+
+Without `--reference`, the trunk check uses the traced native confidence mixture. The script always checks the head separately. None of the earlier coordinate-only timings include this extra scoring pass.

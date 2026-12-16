@@ -80,7 +80,7 @@ struct Tensors {
         return v.p();
     }
     using OnWeight=std::function<void(const string&,Matrix&)>;
-    void load(const fs::path& file,const OnWeight& onWeight={}) {
+    void load(const fs::path& file,const OnWeight& onWeight={},bool mixesOnly=false) {
         std::ifstream in(file, std::ios::binary);
         uint64_t n = 0;
         in.read(reinterpret_cast<char*>(&n), 8);
@@ -93,11 +93,14 @@ struct Tensors {
         vector<char> buffer(8<<20);
         for (const auto& [name, info] : root.o) {
             if (name == "__metadata__") continue;
+            if (mixesOnly && name!="esm_combine.0" && name!="esm_combine.1") continue;
             auto& dims = field(info, "shape").a;
             auto& offsets = field(info, "data_offsets").a;
-            check(field(info, "dtype").s == "F32" && (dims.size()==1 || dims.size()==2)
+            bool plddt=name=="plddt_weight" && dims.size()==3 && natural(dims[0])==24 &&
+                        natural(dims[1])==2048 && natural(dims[2])==50;
+            check(field(info, "dtype").s == "F32" && (dims.size()==1 || dims.size()==2 || plddt)
                   && offsets.size()==2 && !has(name), "Invalid FP32 tensor " + name);
-            auto r = dims.size()==1 ? 1 : natural(dims.front()), c = natural(dims.back());
+            auto r = plddt ? 24*2048 : dims.size()==1 ? 1 : natural(dims.front()), c = natural(dims.back());
             auto begin = natural(offsets[0]), end = natural(offsets[1]);
             check(r <= INT_MAX && c <= INT_MAX && r*c <= INT_MAX-256 &&
                   end-begin == 4*r*c && 8+n+end <= fileSize, "Invalid bounds for " + name);

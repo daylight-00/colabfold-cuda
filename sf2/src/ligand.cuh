@@ -1,9 +1,10 @@
-// Optional native single-component ligand inputs. Geometry follows colabfold-cpp,
-// not the RDKit conformer generator used in Apple's reference preparation.
+// Optional native ligands. The default uses colabfold-cpp for SMILES.
+// Trusted RDKit and LAPACKE libraries can be selected independently.
 #pragma once
 #include "../../cpp/featurise/chem.h"
 #include <numeric>
 #include <dlfcn.h>
+#include "rdkit_api.cuh"
 
 namespace sf2 {
 // Optional LP64 LAPACKE driver matching the generalized FP32 solve used
@@ -13,7 +14,19 @@ struct LigandSolver {
     std::shared_ptr<void> handle;
     Ssygvd solve=nullptr;
 
-    explicit LigandSolver(const fs::path& library) {
+    std::shared_ptr<void> chemistry;
+    decltype(&sf2_rdkit_v1) embed=nullptr;
+    decltype(&sf2_ccd_stereo_v1) assign=nullptr;
+    LigandSolver(const fs::path& library,const fs::path& rdkit) {
+        if (!rdkit.empty()) {
+            check(rdkit.is_absolute(),"--ligand-rdkit needs an absolute plugin path");
+            void* lib=dlopen(rdkit.c_str(),RTLD_NOW|RTLD_LOCAL);
+            if (!lib) throw std::runtime_error(string("Cannot load RDKit plugin: ")+dlerror());
+            chemistry.reset(lib,[](void* p){dlclose(p);});
+            embed=reinterpret_cast<decltype(embed)>(dlsym(lib,"sf2_rdkit_v1"));
+            assign=reinterpret_cast<decltype(assign)>(dlsym(lib,"sf2_ccd_stereo_v1"));
+            check(embed && assign,"Missing SF2 RDKit plugin symbols in "+rdkit.string());
+        }
         if (library.empty()) return;
         check(library.is_absolute(),"--ligand-lapack needs an absolute library path");
         void* lib=dlopen(library.c_str(),RTLD_NOW|RTLD_LOCAL);
@@ -23,6 +36,8 @@ struct LigandSolver {
         if (config) check(string(config()).find("USE64BITINT")==string::npos,
                           "Expected LP64 OpenBLAS, got ILP64");
         solve=reinterpret_cast<Ssygvd>(dlsym(lib,"LAPACKE_ssygvd"));
+        // The LP64 OpenBLAS distributed with SciPy prefixes exported symbols.
+        if (!solve) solve=reinterpret_cast<Ssygvd>(dlsym(lib,"scipy_LAPACKE_ssygvd"));
         check(solve,"Missing LAPACKE_ssygvd in "+library.string());
     }
 
@@ -49,9 +64,30 @@ struct Ligand {
     vector<int> stereo;
     vector<double> modes;
 
-    static Ligand smiles(const string& id,const string& smiles,int index) {
+    static Ligand smiles(const string& id,const string& smiles,int index,const LigandSolver& solver) {
         check(!smiles.empty() && smiles.size()<=4096 && smiles.find('.')==string::npos,
               "Expected one connected SMILES component");
+        if (solver.embed) {
+            check(smiles.find(char(0))==string::npos,"Invalid SMILES");
+            Sf2Conformer result{};
+            if (solver.embed(smiles.c_str(),&result)) throw std::runtime_error(result.error);
+            check(result.n>0 && result.n<=257 && result.edges>=0 && result.edges<=2048,"Invalid RDKit output");
+            Ligand l{id};
+            l.mol.smiles=true;
+            l.mol.code="LIG"+std::to_string(index);
+            std::map<int,int> counts;
+            for (int i=0;i<result.n;++i) {
+                auto& a=result.atoms[i];
+                string name=lf::upper(lf::elementSymbols().at(a.element-1))+std::to_string(counts[a.element]++);
+                l.mol.atoms.push_back({name,a.element,double(a.charge),false,bool(a.stereo),a.x,a.y,a.z});
+                l.stereo.push_back(a.stereo);
+            }
+            for (int i=0;i<result.edges;++i) {
+                auto& b=result.bonds[i];
+                l.mol.bonds.push_back({b.from,b.to,b.order});
+            }
+            return l;
+        }
         auto view=lf::chem::canon::rdkitView(smiles);
         check(view.heavyCount>0 && view.heavyCount<=257,"Unsupported SMILES atom count");
         auto& m=view.m;
@@ -78,7 +114,7 @@ struct Ligand {
         }
         return l;
     }
-    static Ligand ccd(const string& id,const string& code,const fs::path& dir) {
+    static Ligand ccd(const string& id,const string& code,const fs::path& dir,const LigandSolver& solver) {
         check(!dir.empty(),"CCD inputs require --ccd-dir containing local CODE.cif files");
         check(!code.empty() && code.size()<=8 && code.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")==string::npos,
               "Invalid CCD identifier");
@@ -89,11 +125,47 @@ struct Ligand {
         auto col=[&](const string& key) { return std::find(t.columns.begin(),t.columns.end(),key)-t.columns.begin(); };
         size_t name=col("atom_id"), stereo=col("pdbx_stereo_config");
         std::map<string,int> labels;
+        check(name<t.columns.size(),"Missing CCD atom names");
         for (auto& row:t.rows) {
             string tag=stereo<row.size()?row[stereo]:"";
             labels[row.at(name)]=tag=="R"?1:tag=="S"?2:0;
         }
-        for (auto& a:l.mol.atoms) l.stereo.push_back(labels.at(a.name));
+        // The shared parser centres heavy atoms. SF2 encodes the unmodified
+        // ideal coordinates, including their offset from the origin.
+        std::map<string,const vector<string>*> rows;
+        for (auto& row:t.rows) rows.emplace(row.at(name),&row);
+        size_t x=col("pdbx_model_Cartn_x_ideal"),y=col("pdbx_model_Cartn_y_ideal"),z=col("pdbx_model_Cartn_z_ideal");
+        for (auto& a:l.mol.atoms) {
+            auto& row=*rows.at(a.name);
+            check(x<row.size() && y<row.size() && z<row.size(),"Missing CCD ideal coordinates");
+            a.x=lf::jsParseFloat(row[x]);
+            a.y=lf::jsParseFloat(row[y]);
+            a.z=lf::jsParseFloat(row[z]);
+            l.stereo.push_back(labels.at(a.name));
+        }
+        if (solver.assign && l.mol.atoms.size()>1) {
+            check(l.mol.atoms.size()<=257 && l.mol.bonds.size()<=2048,"Oversized CCD component");
+            Sf2Conformer ref{};
+            std::map<string,int> index;
+            for (auto& a:l.mol.atoms) {
+                index[a.name]=ref.n;
+                ref.atoms[ref.n++]={a.element,int(a.charge),0,a.x,a.y,a.z};
+            }
+            // Preserve the CCD's Kekule bond orders for hydrogen inference.
+            auto bonds=lf::loopOf(text,"_chem_comp_bond");
+            auto field=[&](string key) {
+                return std::find(bonds.columns.begin(),bonds.columns.end(),key)-bonds.columns.begin();
+            };
+            for (auto& row:bonds.rows) {
+                auto i=index.find(row.at(field("atom_id_1"))),j=index.find(row.at(field("atom_id_2")));
+                if (i==index.end() || j==index.end()) continue;
+                auto order=row.at(field("value_order"));
+                check(ref.edges<2048,"Too many CCD bonds");
+                ref.bonds[ref.edges++]={i->second,j->second,order=="DOUB"?2:order=="TRIP"?3:1};
+            }
+            if (solver.assign(&ref)) throw std::runtime_error(code+": "+ref.error);
+            for (int i=0;i<ref.n;++i) l.stereo[i]=ref.atoms[i].stereo;
+        }
         return l;
     }
 

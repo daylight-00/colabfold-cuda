@@ -161,7 +161,7 @@ struct Job : Tensors {
                                   cudaMemcpyDeviceToDevice,cudaStreamPerThread));
     }
 
-    Matrix velocity(const Matrix& y, float time, const Matrix& self, const float* clock=nullptr) {
+    Matrix velocity(const Matrix& y, float time, const Matrix& self, const float* clock=nullptr,bool latentOnly=false) {
         int n=this->n*batch, t=this->t*batch;
         auto saved=cache.current.p() ? &cache : nullptr;
         Matrix c;
@@ -186,6 +186,7 @@ struct Job : Tensors {
         joinK<<<blocks(input.size()),256>>>(input.p(),z.p(),encoding.p(),input.size(),input.cols);
         auto flow=net.trunk(net.project(input,"flow_latent_project"),"flow_trunk",get("token_rope"),c,batch,saved);
         flow.shape(t,d);
+        if (latentOnly) return flow;
         gatherK<<<blocks(skip.size()),256>>>(skip.p(),flow.p(),get("mapping").p(),skip.size(),d);
         auto dec=net.trunk(net.project(skip,"atom_decoder_down_proj"),"atom_decoder",get("atom_rope"),
                            saved ? Matrix{} : net.project(c,"atom_decoder_c_proj"),batch,saved);

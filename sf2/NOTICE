@@ -9,7 +9,8 @@ their respective terms. No trained weights are included.
 Native single-sequence inference also uses Profluent-E1 (Copyright 2025
 Profluent Bio Inc.) and Biohub ESM-C 6B. See LICENSE.e1 and NOTICE.e1.
 The CUDA tower implementations and checkpoint readers are new to this port.
-The optional ligand front end uses the existing colabfold-cpp chemistry code.
+The ligand front end uses colabfold-cpp and optionally links to a user-supplied
+RDKit installation via a native plugin. No RDKit or LAPACK binaries are bundled.
 
 Changes in this derivative
 - Added direct single-sequence input, a native standard protein dictionary,
@@ -22,7 +23,12 @@ Changes in this derivative
   and a shared MSA context across independent pose draws.
 - Added pose batching, cached conditioning, fused BF16 operations and optional
   cuBLASLt algorithm selection.
-- Added support for multiple prepared jobs and omitted confidence scoring.
+- Added support for multiple prepared jobs and native ligand compatibility.
+- Implemented the optional SimpleFold2-Confidence head and scoring in C++/CUDA.
+  The Apple head and metrics draw on Protenix (Copyright 2024 ByteDance and/or
+  its affiliates), La-Proteina (Copyright 2025 NVIDIA) and OpenFold3 (Copyright
+  2026 AlQuraishi Laboratory), under Apache-2.0. See LICENSE.apache.
+  See LICENSE.boltz for the Boltz distance and expectation attribution.
 
 The sampler follows the Apple implementation derived from Protenix.
 Copyright 2024 ByteDance and/or its affiliates. See LICENSE.apache.

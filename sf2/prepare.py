@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from safetensors import safe_open
 from safetensors.torch import save_file
 from simplefold2.data.build import build_structure
 from simplefold2.data.featurize import featurize, model_inputs
@@ -134,6 +135,17 @@ def prepare(args):
     # Only the learned PLM mix and position buffers are needed on device.
     arch = model.arch
     arch.esm_combine.cuda()
+    if args.confidence_dir:
+        # Keep raw PLM layers for a second, independently weighted reference.
+        from copy import copy
+
+        scoring = copy(arch)
+        scoring._modules = arch._modules.copy()
+        shard = args.confidence_dir / "model-00001-of-00003.safetensors"
+        with safe_open(shard, framework="pt") as f:
+            scoring.esm_combine = torch.nn.ParameterList(
+                [f.get_tensor(f"esm_combine.{i}").cuda() for i in range(2)]
+            )
     arch.coord_embedder.cuda()
     arch.index_embedder.cuda()
     for trunk in (arch.atom_encoder, arch.flow_trunk):
@@ -160,6 +172,10 @@ def prepare(args):
                                        max_msa_seqlen=pred.max_msa_seqlen,
                                        max_context_tokens=pred.max_context_tokens, tokenizer=pred.tokenizer)
             batch = model.processor.preprocess_inference({**base, **inputs}, {pred.esmc_idx: esmc})
+            if args.confidence_dir:
+                ref = scoring._combine_esm_layers(dict(batch))
+                save_file({k: v.contiguous().cpu() for k, v in ref.items() if torch.is_tensor(v)},
+                          str(out / "confidence_reference.safetensors"))
             arch._combine_esm_layers(batch)
             suffix = f"_{seed}" if per_pose else ""
             save(pack(arch, batch), out / f"features{suffix}.safetensors")
@@ -187,7 +203,11 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--gate", action="store_true", help="Also export unpacked reference features")
+    parser.add_argument("--confidence-dir", type=Path,
+                        help="Also prepare the independent Apple confidence test batch for native single-sequence inputs")
     args = parser.parse_args()
+    if args.confidence_dir and args.msa_mode != "single":
+        parser.error("--confidence-dir requires --msa-mode single")
     if args.samples < 1 or args.seed < 0:
         parser.error("Use a nonnegative seed and a positive sample count")
     if not all(p.is_dir() for p in (args.weights_dir, args.esmc, args.e1)):

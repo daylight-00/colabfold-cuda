@@ -1,6 +1,7 @@
-// Standalone coordinate-only SimpleFold2 port for research. See ../NOTICE.
+// Standalone SimpleFold2 port for research. See ../NOTICE.
 #include "sampler.cuh"
 #include "sequence.cuh"
+#include "scoring.cuh"
 #include <charconv>
 #include <chrono>
 
@@ -13,7 +14,8 @@ int number(const string& text, int low, int high) {
     return x;
 }
 int run(int argc, char** argv) {
-    fs::path dir, out, e1Dir, esmcDir, ccd, lapack;
+    fs::path dir, out, e1Dir, esmcDir, ccd, lapack, rdkit, confidence;
+    bool dense=false;
     using Clock=std::chrono::steady_clock;
     auto entered=Clock::now();
     std::cerr << "cf-sf2 | SimpleFold2 with Profluent-E1 and ESM-C | research only\n";
@@ -30,11 +32,17 @@ int run(int argc, char** argv) {
                          "       or --job=FASTA|JSON|PREPARED_DIR (repeatable, PLMs for native jobs)\n"
                          "       [--steps=200] [--seed=42] [--samples=5] [--tf32 | --bf16 [--fp32-attention]] [--graph] [--trace]\n"
                          "       [--plm-cache=host|device|none] [--ccd-dir=DIR] [--ligand-lapack=/path/to/liblapacke.so]\n"
-                         "       [--fast] [--pose-batch=1] [--tune]\n"
+                         "       [--ligand-rdkit=/path/to/sf2-rdkit.so] [--fast] [--pose-batch=1] [--tune]\n"
+                         "       [--confidence-dir=DIR [--write-pae]]\n"
                          "SimpleFold2 protein sequences or prepared jobs, one mmCIF per consecutive seed. Research only.\n";
             return 0;
         }
         if (a=="--trace") trace=true;
+        else if (a=="--write-pae") dense=true;
+        else if (a.find("--confidence-dir=")==0) {
+            confidence=a.substr(17);
+            check(!confidence.empty(),"Missing --confidence-dir");
+        }
         else if (a=="--fast") fast=true;
         else if (a=="--tune") tune=true;
         else if (a.find("--pose-batch=")==0) poseBatch=number(a.substr(13),1,5);
@@ -43,6 +51,10 @@ int run(int argc, char** argv) {
         else if (a=="--graph") graph=true;
         else if (a=="--fp32-attention") denseAttention=true;
         else if (a.find("--job=")==0) sources.emplace_back(false,a.substr(6));
+        else if (a.find("--ligand-rdkit=")==0) {
+            rdkit=a.substr(15);
+            check(!rdkit.empty(),"Missing --ligand-rdkit path");
+        }
         else if (a.find("--ligand-lapack=")==0) {
             lapack=a.substr(16);
             check(!lapack.empty(),"Missing --ligand-lapack path");
@@ -66,7 +78,7 @@ int run(int argc, char** argv) {
     check(!trace || poseBatch==1,"--trace requires --pose-batch=1");
     check(cache=="host" || cache=="device" || cache=="none","Invalid --plm-cache");
     std::set<string> names;
-    LigandSolver solver(lapack);
+    LigandSolver solver(lapack,rdkit);
     bool native=false;
     vector<double> parse;
     for (auto& [literal,src]:sources) {
@@ -81,6 +93,28 @@ int run(int argc, char** argv) {
         native|=q.prepared.empty();
     }
     check(!native || (!e1Dir.empty() && !esmcDir.empty()),"Native jobs require --e1 and --esmc");
+    check(!dense || !confidence.empty(),"--write-pae requires --confidence-dir");
+    check(!fs::exists(dir/"confidence.safetensors"),"Use the structure model for --weights-dir");
+    Tensors mixes;
+    vector<ScoreInput> saved;
+    if (!confidence.empty()) {
+        for (auto& q:jobs) {
+            check(q.prepared.empty(),"Confidence requires native input to mix PLM states");
+            check(q.tokens<=4095,"Too many tokens for confidence pair tensors");
+        }
+        check(fs::is_regular_file(confidence/"confidence.safetensors"),"Missing confidence head");
+        auto meta=lf::JsonReader(readText(confidence/"export_metadata.json"),true).parse();
+        check(field(meta,"model_name").s=="SimpleFold2-Confidence" && field(meta,"trunk_weights").s=="live",
+              "Expected an Apple confidence checkpoint with live trunk weights");
+        for (int i=1;i<=3;++i) {
+            string name="model-0000"+std::to_string(i)+"-of-00003.safetensors";
+            check(fs::is_regular_file(confidence/name),"Missing confidence shard "+name);
+        }
+        mixes.load(confidence/"model-00001-of-00003.safetensors",{},true);
+        mixes.get("esm_combine.0").shape(1,31);
+        mixes.get("esm_combine.1").shape(1,81);
+        saved.resize(jobs.size());
+    }
     cudaMemPool_t pool;
     gpu(cudaDeviceGetDefaultMemPool(&pool,0));
     uint64_t limit=UINT64_MAX;
@@ -127,12 +161,14 @@ int run(int argc, char** argv) {
         if (!query.ligands.empty())
             std::cerr << "cf-sf2: experimental ligand input ("
                       << (solver.solve?"LAPACKE_ssygvd":"Jacobi")
-                      << "). Atom order, geometry and spectral features may differ from Apple.\n";
-        if (solver.solve && !query.ligands.empty())
+                      << (solver.embed?", RDKit":", colabfold-cpp")
+                      << "). Verify component identity against Apple preprocessing.\n";
+        if (solver.solve && !solver.embed && !query.ligands.empty())
             std::cerr << "cf-sf2: LAPACK preserves input atom order. Use Apple-matched order for comparisons.\n";
         double prep=0;
         if (path.empty()) {
-            auto data=input->make(query,tmpl);
+            auto data=input->make(query,tmpl,confidence.empty()?nullptr:&mixes,
+                                  confidence.empty()?nullptr:&saved[index]);
             prep=parse[index]+std::chrono::duration<double>(Clock::now()-start).count();
             if (trace) {
                 fs::create_directories(dest);
@@ -165,6 +201,7 @@ int run(int argc, char** argv) {
                 pose.rows=job->n;
                 pose.cols=3;
                 pose.data=std::shared_ptr<float>(coords.data,coords.p()+j*pose.size());
+                if (!confidence.empty()) saved[index].poses.push_back(pose.host());
                 writePose(dest/("seed_"+s)/(name+"_seed_"+s+"_sample_0.cif"),tmpl,pose);
             }
         }
@@ -174,6 +211,17 @@ int run(int argc, char** argv) {
                   << " attention=" << (net.tensorAttention ? "bf16" : "fp32")
                   << " fast=" << fast << " pose_batch=" << poseBatch << " tune=" << tune
                   << " native=" << path.empty() << " input_seconds=" << prep << " seconds=" << elapsed << std::endl;
+    }
+    if (!confidence.empty()) {
+        input.reset();
+        net.items.clear();
+        net.packed.clear();
+        gpu(cudaDeviceSynchronize());
+        gpu(cudaMemPoolTrimTo(pool,0));
+        auto start=Clock::now();
+        scoreJobs(confidence,out,jobs,saved,seed,bf16,dense,trace);
+        std::cerr << "cf-sf2: confidence_seconds=" << std::chrono::duration<double>(Clock::now()-start).count()
+                  << " trunk=" << (bf16?"bf16":"fp32") << " head=fp32\n";
     }
     std::cerr << "cf-sf2: process_seconds=" << std::chrono::duration<double>(Clock::now()-entered).count()
               << " jobs=" << jobs.size() << "\n";

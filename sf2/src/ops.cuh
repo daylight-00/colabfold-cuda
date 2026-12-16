@@ -92,7 +92,7 @@ __global__ void rotateK(float* qkv, const float* rope, const float* qw, const fl
 
 // One CTA per query/head. Keep just its valid scores, never a square atom mask.
 // Atom query blocks of 32 see a 128-key window clipped at either end.
-__global__ void attentionK(const float* qkv, float* out, int n, int d, bool local) {
+__global__ void attentionK(const float* qkv, float* out, int n, int d, bool local, const float* pair=nullptr) {
     qkv+=size_t(blockIdx.z)*n*3*d;
     out+=size_t(blockIdx.z)*n*d;
     extern __shared__ float prob[];
@@ -104,6 +104,7 @@ __global__ void attentionK(const float* qkv, float* out, int n, int d, bool loca
     for (int j=lo+warp; j<hi; j+=8) {
         auto k=qkv+j*3*d+d+h;
         float p=warpSum(a*k[lane]+b*k[lane+32])*0.125f;
+        if (pair) p+=pair[(r*n+j)*(d/64)+blockIdx.y];
         if (!lane) prob[j-lo]=p;
         peak=fmaxf(peak,p);
     }
@@ -281,7 +282,7 @@ struct Net : Tensors {
         return norm(linear(x,key+".proj"),key+".norm");
     }
     Matrix attention(const Matrix& x, const string& key, const Matrix& rope, bool local,
-                     int batch, const float* mod) const {
+                     int batch, const float* mod, const float* pair=nullptr) const {
         int n=x.rows/batch, d=x.cols;
         check(d%64==0 && (local || n<=8192), "Unsupported attention dimensions");
         rope.shape(x.rows,64);
@@ -301,10 +302,10 @@ struct Net : Tensors {
         Matrix out(x.rows,d);
         rotateK<<<dim3(x.rows*(d/64),2),32>>>(qkv.p(),rope.p(),ptr(key+".q_norm.scale",64),
                                           ptr(key+".k_norm.scale",64),d/64);
-        if (tensorAttention) {
+        if (tensorAttention && !pair) {
             attentionBF<<<dim3((n+31)/32,d/64,batch),64>>>(qkv.p(),out.p(),n,d,local);
         } else {
-            attentionK<<<dim3(n,d/64,batch),256,(local ? 128 : n)*sizeof(float)>>>(qkv.p(),out.p(),n,d,local);
+            attentionK<<<dim3(n,d/64,batch),256,(local ? 128 : n)*sizeof(float)>>>(qkv.p(),out.p(),n,d,local,pair);
         }
         return linear(out,key+".proj",!fast);
     }
