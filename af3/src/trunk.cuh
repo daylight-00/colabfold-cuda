@@ -1492,7 +1492,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
 // [S][n][G][K], times the MSA mask; P[i,j,g,k,l] = sum_s L[s,i,g,k] R[s,j,g,l] - NOT divided by any count;
 // P = LN(P; eps 0.1, scale, offset) over its G*K*K; pair += P Wout + b. f32 throughout: the sum grows with
 // the alignment's depth before the norm.
-// For eight groups of eight, read both projections in row order. A half warp covers one row.
+// A half warp reads one row of eight groups, two float4s per group.
 __global__ void groupMajor8K(const float4* L, const float4* R, const float* mask, float4* Lg, float4* Rg, size_t chunkRows, size_t rows) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t row = t / 16;
@@ -1624,6 +1624,10 @@ __global__ void groupMajorDualRowsK(const float* __restrict__ L, const float* __
   size_t dst = (((size_t)g * S + s0 + s) * n + i) * K + k;
   Lg[dst] = L[t] * m; Rg[dst] = R[t] * m;
 }
+// Even a deep MSA can end in a short chunk that favors the original kernels.
+inline bool deepMsaChunk(int msaDepth, size_t chunkPositions) {
+  return msaDepth >= 1024 && chunkPositions >= (1u << 17);
+}
 inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
   int O = (int)M.meta(pre + ".outerChannels"), G = (int)M.meta(pre + ".groups"), K = O / G, per = G * K * K;
@@ -1646,8 +1650,8 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
     layerNorm2<float, float>(t.msa + (size_t)s0 * n * Cm, ln, cr, Cm, pre + ".layerNormInputScale", pre + ".layerNormInputOffset");
     linear<float, float>(ln, L, cr, Cm, O, pre + ".leftProjection");
     linear<float, float>(ln, R, cr, Cm, O, pre + ".rightProjection");
-    if (G == 8 && K == 8 && S >= 1024 && cr >= (1u << 17)) {
-      // The projections start at this chunk. The destination group stride spans the full alignment.
+    if (G == 8 && O == 64 && deepMsaChunk(S, cr)) {
+      // L and R are chunk-local. The output group stride spans all S rows.
       size_t offset = (size_t)s0 * n;
       groupMajor8K<<<blocks(cr * 16), 256, 0, STREAM>>>((const float4*)L, (const float4*)R, t.msaMask + offset,
                                                        (float4*)(Lg + offset * K), (float4*)(Rg + offset * K), cr, rows);
@@ -1781,8 +1785,7 @@ __global__ void keyMaskK(const float* msaMask, float* keyMask, int S, int n) {
   float m = 0; for (int s = 0; s < S; ++s) m = fmaxf(m, msaMask[(size_t)s * n + j]);
   keyMask[j] = m;
 }
-// Chai-1: one warp reads eight heads of 32 halves at one (sequence, token).
-// Apply the same half mask as scaleRowsK before writing the padded head-major layout.
+// One warp masks and packs eight 32-wide heads for one (sequence, token).
 __global__ void msaMaskedHeads8K(const uint4* v, const float* mask, uint4* out, int S, int n, int np) {
   int j = blockIdx.x * 8 + threadIdx.x / 32, s = blockIdx.y, c = threadIdx.x % 32;
   uint4 val = make_uint4(0, 0, 0, 0);
@@ -2061,8 +2064,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, Wd, (int)cr, Cm, &one, Wvg, cudaType<T>(), Wd,
        (long long)Cm * Wd, lnc, cudaType<T>(), Cm, 0, &zero, vg, cudaType<T>(), Wd, (long long)Sc * n * Wd, 2,
        CUBLAS_COMPUTE_32F, std::is_same_v<T, float> && !F32_TF32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    // Small chunks can lose to the original two passes. Check the actual size, including the tail.
-    if (chaiMask && std::is_same_v<T, half> && heads == 8 && d == 32 && S >= 1024 && cr >= (1u << 17) && sc <= 65535) {
+    if (chaiMask && std::is_same_v<T, half> && heads == 8 && d == 32 && sc <= 65535 && deepMsaChunk(S, cr)) {
       msaMaskedHeads8K<<<dim3(ldw / 8, sc), 256, 0, STREAM>>>((const uint4*)v, t.msaMask + (size_t)s0 * n,
                                                             (uint4*)vh, sc, n, ldw);
     } else {
