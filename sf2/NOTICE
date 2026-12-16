@@ -1,0 +1,19 @@
+Apple Machine Learning Research Model is licensed under the Apple Machine Learning Research Model License Agreement.
+
+This research port is a derivative of SimpleFold2 by Apple Inc.
+https://github.com/apple-aiml-research/ml-simplefold/tree/79af3612c0aa8972e4133085bbca23434b0bfb29
+The original model agreement is in LICENSE_MODEL. The source code notice and
+MIT license are in LICENSE.apple. The separate E1 and ESM-C releases retain
+their respective terms. No trained weights are included.
+
+Changes in this derivative
+- Split Apple preprocessing and PLM inference from coordinate sampling.
+- Added optional host staging of the ESM-C transformer blocks.
+- Implemented the structure network, local attention and sampler in CUDA
+  with FP32 weights and optional TF32 matrix multiplication.
+- Added support for multiple prepared jobs and omitted confidence scoring.
+
+The sampler follows the Apple implementation derived from Protenix.
+Copyright 2024 ByteDance and/or its affiliates. See LICENSE.apache.
+The CUDA Gaussian stream follows PyTorch 2.8's Philox draw order.
+See LICENSE.pytorch for the PyTorch copyright and BSD license.

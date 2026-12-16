@@ -2,7 +2,7 @@
 # Build the ports for this machine's GPU, and the featurisers beside them:
 #
 #   bash build.sh                              cf-af3, cf-af2 and cf-ef2
-#   bash build.sh [af3] [plm] [af2] [ef2] [bioemu2] [rfd4p] [msap]   the ports named
+#   bash build.sh [af3] [plm] [sf2] [af2] [ef2] [bioemu2] [rfd4p] [msap]   the ports named
 #   bash build.sh featurise                    the featurisers alone (no GPU, no nvcc)
 #
 # The featurisers (cpp/featurise: host C++, a job JSON in and each port's input out, and the weight fetcher) are
@@ -41,7 +41,7 @@ for a in $archs; do
 done
 [ ${#ports[@]} -gt 0 ] || ports=(af3 af2 ef2)
 for port in "${ports[@]}"; do      # (named before anything is forked: a typo must not leave half a build running)
-  case "$port" in af3|af2|plm|ef2|msap|mfold|bioemu2|rfd4p|featurise) ;; *) echo "unknown port $port (af3, af2, plm, ef2, msap, mfold, bioemu2, rfd4p, featurise)" >&2; exit 1 ;; esac
+  case "$port" in af3|af2|plm|sf2|ef2|msap|mfold|bioemu2|rfd4p|featurise) ;; *) echo "unknown port $port (af3, af2, plm, sf2, ef2, msap, mfold, bioemu2, rfd4p, featurise)" >&2; exit 1 ;; esac
 done
 cc="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d '. ')"
 arch="sm_$cc"; [ "$cc" = 100 ] && arch=sm_100a   # (a B200: the arch-specific target, which carries the tcgen05 kernels)
@@ -148,7 +148,7 @@ if [ -z "$cc" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
   echo "no NVIDIA GPU (nvidia-smi says nothing) - to build for a card that is not here, name it: --archs=\"80\"" >&2; exit 1; fi
 building=(); ready=()
 for port in "${ports[@]}"; do
-  case "$port" in featurise) continue ;; af3|af2|plm) fast=--use_fast_math ;; ef2|msap|mfold|bioemu2|rfd4p) fast="" ;; *) echo "unknown port $port" >&2; exit 1 ;; esac
+  case "$port" in featurise) continue ;; af3|af2|plm) fast=--use_fast_math ;; sf2|ef2|msap|mfold|bioemu2|rfd4p) fast="" ;; *) echo "unknown port $port" >&2; exit 1 ;; esac
   # AF3 - the page's default model, so usually the first fold - at full priority and the others niced: a
   # Colab VM has two cores and three compiles, and the first fold waits only on its own port's binary
   prio=""; [ "$port" = af3 ] || prio="nice -n 10"
@@ -162,6 +162,7 @@ for port in "${ports[@]}"; do
   # for that stamp, so a featuriser compiling beside it is never linked half-built or stale)
   extra=(); link=("$sobj"); linkstamp="$sobj.stamp"; linkwant="$fstamp"
   [ "$port" != plm ] || { extra=("$here"/ef2/src/*.cuh); link=(); }
+  [ "$port" != sf2 ] || link=()
   [ "$port" != msap ] || { extra=("$here"/ef2/src/*.cuh "$here"/ef2/src/fp8tri.cu); link=(); }
   # (mfold is Qwen3 on ef2's gemm and swiglu, so their headers are its sources too; it links no featuriser)
   [ "$port" != mfold ] || { extra=("$here"/ef2/src/*.cuh); link=(); }
