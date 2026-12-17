@@ -283,17 +283,23 @@ __global__ void towerFp8EpilogueK(const float* __restrict__ D, float* __restrict
   Y[t] = beta != 0.f ? beta * Y[t] + y : y;
 }
 struct TowerW8 { const __nv_fp8_e4m3* w; const float* sw; };
-inline std::vector<void*> TOWER_W8_MEM;           // (the copies' own allocations, freed when the model is forgotten)
+inline std::vector<void*> TOWER_W8_MEM;           // (projections and scales released together)
+inline size_t TOWER_W8_BYTES = 0;
+inline void dropTowerCopies(std::map<std::string, TowerW8>& cache) {
+  for (void* p : TOWER_W8_MEM) CK(lfFree(p));
+  if (!TOWER_W8_MEM.empty()) ++MEM_GEN;
+  TOWER_W8_MEM.clear(); TOWER_W8_BYTES = 0;
+  cache.clear();
+}
 inline std::map<std::string, TowerW8>& towerW8Cache() {
   static std::map<std::string, TowerW8> cache;
   static const bool hook = (FORGET_HOOKS.push_back([] {
-    for (void* p : TOWER_W8_MEM) CK(cudaFree(p));
-    TOWER_W8_MEM.clear(); cache.clear(); TOWER_FP8 = -1;
+    dropTowerCopies(cache); TOWER_FP8 = -1;
   }), true);
   (void)hook;
   return cache;
 }
-// one matrix's e4m3 copy, from the form the tower holds it in (kept until the model is forgotten)
+// one matrix's e4m3 copy, from the form the tower holds it in (rebuilt after parking)
 inline TowerW8 towerW8(const std::string& w, int in, int out) {
   auto& cache = towerW8Cache();
   auto it = cache.find(w);
@@ -301,6 +307,7 @@ inline TowerW8 towerW8(const std::string& w, int in, int out) {
   __nv_fp8_e4m3* w8; float* sw;
   CK(devMalloc(&w8, (size_t)in * out)); TOWER_W8_MEM.push_back(w8);
   CK(devMalloc(&sw, (size_t)out * sizeof(float))); TOWER_W8_MEM.push_back(sw);
+  TOWER_W8_BYTES += (size_t)in * out + out * sizeof(float);
   {
     const half* w16;
     if (const std::string k = towerKey(w); M.isResident(k)) {   // [in, out] codes, a float32 scale a column
