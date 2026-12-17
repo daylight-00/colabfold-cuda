@@ -207,13 +207,10 @@ static int run(int argc, char** argv) {
       Esmc e{n + 2, width, width/64, ffn, layers, 0, (float)sqrt(layers/36.)};
       int* chain = scratch<int>("plm.chain", n + 2);
       CK(cudaMemsetAsync(chain, 0, tokens.size()*sizeof(int), STREAM));
-      // Match EF2's fused dual LayerNorm rounding. Discard the first result (the shim input).
-      // Its affine parameters have no effect on the second result read by attention.
       auto forward = [&] {
         esmcTower(e, ids, chain, [&](int k, const float* x) {
           if (k == layer) replay.output = x + width;
-        }, scratch<float>("plm.shim", (size_t)e.rows * width), Cw("blocks/0/attn_norm/scale"), Cw("blocks/0/attn_norm/offset"),
-        layer < layers ? layer : -1, /*singleChain=*/true);
+        }, nullptr, nullptr, nullptr, layer < layers ? layer : -1, /*singleChain=*/true, /*matchFold=*/true);
       };
       // The first call sizes the scratch buffers and warms the cuBLAS plans.
       if (graph && ++replay.consecutive == 2) replay.capture(forward);
