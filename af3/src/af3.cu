@@ -1246,7 +1246,8 @@ static int foldMain(int argc, char** argv) {
         d->path = out == "/dev/null" ? out : stem + tag + ext;
       }
       SampleDone* dp = d.get(); done.push_back(std::move(d));
-      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact] {
+      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact, ids = chainNames()] {
+        chainNames() = ids;  // The writer thread has its own chain labels.
         dp->ss = structureScores(dp->xk);              // AF3's clash and disorder terms, this sample's
         dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
         if (!many) return;
