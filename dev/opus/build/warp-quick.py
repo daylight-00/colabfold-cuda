@@ -964,7 +964,12 @@ def projection_headers(files, name, src, kernel_name):
     h += src[src.index("struct LayT3 {"):span(src, "goutTrans3K")[0]]
     if kernel_name == "goutTrans3F16K":
         gap = src[span(src, "goutTrans3K")[2]:span(src, kernel_name)[0]]
-        require(not re.sub(r"//.*", "", gap).strip(), "Unexpected helpers in the 16-bit kernel preamble")
+        gap = re.sub(r"//.*", "", gap)
+        # The fused 8-bit Tin kernel can sit between the two gate projections.
+        if "goutTrans3TinE8K(" in gap:
+            start, _, end = span(gap, "goutTrans3TinE8K")
+            gap = gap[:start] + gap[end:]
+        require(not gap.strip(), "Unexpected helpers in the 16-bit kernel preamble")
     return h
 
 
