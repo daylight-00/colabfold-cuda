@@ -39,12 +39,21 @@ done
 [ -n "$out" ] && { : > "$out"; chmod +x "$out"; }
 EOF
 chmod +x "$SB1/bin/g++"
+# The last quoted include can end at EOF. Its header is outside the featuriser glob.
+printf '#include "../tail.h"' > "$SB1/cpp/featurise/featurise.cpp"
+touch "$SB1/cpp/tail.h"
 err1="$SB1/stderr.txt"
 PATH="$SB1/bin:/usr/bin:/bin" bash "$SB1/build.sh" featurise 2>"$err1"
 if grep -q "nvcc" "$err1"; then
   echo "FAIL: CPU-only build.sh featurise emitted nvcc error: $(cat "$err1")" >&2
   exit 1
 fi
+
+stamp="$SB1/cpp/featurise/featurise.stamp"
+before="$(cat "$stamp")"
+echo '// edited' > "$SB1/cpp/tail.h"
+PATH="$SB1/bin:/usr/bin:/bin" bash "$SB1/build.sh" featurise
+[ "$(cat "$stamp")" != "$before" ] || { echo "FAIL: missed final include without a newline" >&2; exit 1; }
 
 # 2. Failure compiling assign-probe.cpp must fail `build.sh featurise` rather than being swallowed.
 SB2="$TMP/sb2"

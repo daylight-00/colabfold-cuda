@@ -164,7 +164,7 @@ includes() {
       seen[$f]=1; batch+=("$f")
     done
     [ ${#batch[@]} -gt 0 ] || continue
-    while IFS= read -r inc; do
+    while IFS= read -r inc || [ -n "$inc" ]; do
       p="$base/$inc"; [ -f "$p" ] && todo+=("$p")
     done < <(sed -n 's/^[[:space:]]*#[[:space:]]*include[[:space:]]*"\([^"]*\)".*/\1/p' "${batch[@]}")
   done
