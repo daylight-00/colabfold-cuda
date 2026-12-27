@@ -1009,6 +1009,12 @@ __global__ void rowsPerm8K(const uint8_t* __restrict__ in, uint8_t* __restrict__
   const unsigned src = (n & ~31u) | ((n & 6u) << 2) | (((n >> 3) & 3u) << 1) | (n & 1u);
   *reinterpret_cast<uint4*>(out + e) = *reinterpret_cast<const uint4*>(in + (size_t)src * K + k);
 }
+inline size_t& diffE8ResidentBytes() {
+  static size_t bytes = 0;
+  static const bool hook = (FORGET_HOOKS.push_back([] { bytes = 0; }), true);
+  (void)hook;
+  return bytes;
+}
 inline std::pair<const uint8_t*, float> denW8(const half* w, int K, int N, bool perm) {
   static std::map<std::pair<const half*, bool>, std::pair<uint8_t*, float>> made;      // (by the weight, as ptc::kMajor's: forgotten with it)
   static const bool hook = (FORGET_HOOKS.push_back([] { made.clear(); }), true);
@@ -1020,6 +1026,7 @@ inline std::pair<const uint8_t*, float> denW8(const half* w, int K, int N, bool 
     const float mx = tri90::absMaxH(km, e);
     w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
     w8.first = tri90_wpool8(e);
+    diffE8ResidentBytes() += e * 3;
     if (perm) denW8PermK<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, K, N);
     else      tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
     pdlMarkPack();
@@ -3796,6 +3803,12 @@ inline int diffusionBiasStride(int n, int heads) {
   return aligned ? ((n + 31) / 32 * 32) : ((n + 7) / 8 * 8);
 }
 
+#ifndef LF_DIFF_BIAS_STEP_RES
+#define LF_DIFF_BIAS_STEP_RES 1
+#endif
+#ifndef LF_DIFF_OUT_E8
+#define LF_DIFF_OUT_E8 1
+#endif
 inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup = nullptr) {
   const std::string T = "diffusion.transformer";
   int C = (int)M.meta(T + ".channels"), Cc = (int)M.meta(T + ".condChannels"), Cz = (int)M.meta(T + ".pairChannels");
@@ -3912,15 +3925,37 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     for (auto& [k, v] : SCRATCH) if (!k.compare(0, 5, "dt.bh") || (!given && k == "dt.pn16")) held += v.second;
     // (each count its own lever: a lever declined stays declined for the fold, and under one name the first "no", to all of them, answered
     // for every smaller count: none was kept where most fitted - CZ)
-    auto fits = [&](size_t need, const char* tier) {
-      return lever((std::string("diff.biasesHeld") + tier).c_str(), need > held ? need - held : 0); };
-    int kept = fits((size_t)tc.nblocks * heads * heldRows * tc.stride * elemB + (useBiasE8 ? pnBytes : 0), "") ? nSB : 0;
-    if (kept < nSB) while (kept + 1 < nSB && fits((size_t)(kept + 2) * sbBytes + pnBytes, std::to_string(kept + 2).c_str())) ++kept;   // kept + the shared set
+#if LF_DIFF_BIAS_STEP_RES
+    const size_t ldnS = (size_t)tc.nblocks * 4 * C, ldrS = (size_t)tc.nblocks * 2 * C;
+    const bool anyUp = hasW(T + ".superBlocks.0.blocks.0.ffwAToB");
+    const int I = C * (M.has(T + ".transitionFactor") ? (int)M.meta(T + ".transitionFactor") : 2);
+    const bool noRes = M.flag(T + ".noResidual");
+    const size_t w8PerBlk =
+        ((!anyUp && C == 768) ? (size_t)4 * C * C : 0) +
+        ((LF_DIFF_OUT_E8 && (ccOf() == 120 || (LF_TOK2R_SM89 && ccOf() == 89)) && !useBiasE8 && C == 768) ? (size_t)C * C : 0) +
+        ((!noRes && C == 768) ? (size_t)(anyUp ? 3 : 2) * I * C : 0) +
+        ((I == 1536) ? (size_t)I * C : 0);
+    const size_t stepW8Total = diffE8Lt() ? (size_t)tc.nblocks * w8PerBlk * 3 : 0;
+    const size_t stepW8Res = diffE8ResidentBytes();
+    const size_t stepW8 = stepW8Total > stepW8Res ? stepW8Total - stepW8Res : 0;
+    const size_t stepAfter = (size_t)n * (ldnS + ldrS) * 2 + (size_t)n * 360000 + stepW8;
+    const size_t pnFreed = (given && sh::DLO < 0) ? pairs * Cz * 2 : 0;   // !lazy releases dt.pn16 before step 0
+    const size_t stepAfterAll = stepAfter > pnFreed ? stepAfter - pnFreed : 0;
+#else
+    const size_t stepAfter = 0, stepAfterAll = 0;
+#endif
+    auto fits = [&](size_t need, const char* tier, size_t after = 0) {
+      const size_t extra = need > held ? need - held : 0;
+      if (after && !roomFor(extra + after)) return false;
+      return lever((std::string("diff.biasesHeld") + tier).c_str(), extra);
+    };
+    int kept = fits((size_t)tc.nblocks * heads * heldRows * tc.stride * elemB + (useBiasE8 ? pnBytes : 0), "", stepAfterAll) ? nSB : 0;
+    if (kept < nSB) while (kept + 1 < nSB && fits((size_t)(kept + 2) * sbBytes + pnBytes, std::to_string(kept + 2).c_str(), stepAfter)) ++kept;   // kept + the shared set
     bool lazy = kept < nSB;
     // at the card's limit even one super block's set does not fit beside the f16 pair: one block's set, made as the step
     // reaches each block - the f16 pair read four times a super block where it was read once, so only there (AF3's
     // fused shape: 128 channels, 4 blocks of 16 heads)
-    tc.oneBlock = lazy && kept == 0 && Cz == 128 && perSuper * heads == 64 && tc.stride % 8 == 0 && !fits(sbBytes + pnBytes, "1");
+    tc.oneBlock = lazy && kept == 0 && Cz == 128 && perSuper * heads == 64 && tc.stride % 8 == 0 && !fits(sbBytes + pnBytes, "1", stepAfter);
     if (given || lazy || useBiasE8) {
       // the LayerNorm'd pair kept in f16 (half the f32 pair it is made from); with `lazy`, biases for one
       // super block at a time, made as the step reaches it - 24 blocks' biases held were 768 bytes a pair,
@@ -4874,6 +4909,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           const float mx = tri90::absMaxH(km, e);
           w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
           w8.first = tri90_wpool8(e);
+          diffE8ResidentBytes() += e * 3;
           tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
           pdlMarkPack();
         }
@@ -5153,6 +5189,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             const float mx = tri90::absMaxH(km, e);
             w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
             w8.first = tri90_wpool8(e);
+            diffE8ResidentBytes() += e * 3;
             tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
             pdlMarkPack();
           }
@@ -6104,6 +6141,9 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     f.enc = prepareEncoder(E, "atomReference", trunkSingle, nullptr);
     ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
     if (shardedPair) mg::release({ "sh.enc.tp" });   // (read by the encoder's preparation alone, folded into its atom pairs)
+#if LF_DIFF_BIAS_STEP_RES
+    else releaseScratch({ "enc.tp", "enc.h1", "enc.h2" });
+#endif
     f.dec = prepareDecoder(f.enc);
     PN16_GIVEN = pn16;
     prepareTransformer(nullptr, n);
