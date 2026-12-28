@@ -2520,7 +2520,8 @@ static int foldMain(int argc, char** argv) {
       FILE* rf = openOut(stem + "_ranking_scores.csv", "w");
       fprintf(rf, "seed,sample,ranking_score\n");
       for (auto& r : ranking) fprintf(rf, "%s\n", r.c_str());
-      fclose(rf);
+      const bool bad = ferror(rf) != 0;
+      if (fclose(rf) != 0 || bad) { fprintf(stderr, "Error: cannot write %s_ranking_scores.csv\n", stem.c_str()); lfExit(1); }
     }
     if (structural) {
       DIFF_EXTRA_BIAS = nullptr;
