@@ -36,8 +36,12 @@ def kernels(exe):
             if b[:4] != b'\x7fELF':
                 continue
             files += 1
-            for item in parse_cubin(b):
-                c[item] += 1
+            # cuobjdump names each image <program>.<index>.<sm>.cubin. The index can change on relink.
+            target = re.search(r'\.(sm_[0-9]+[a-z]?)\.cubin$', f)
+            if not target:
+                raise SystemExit(f'cannot identify CUDA target in {f}')
+            for name, digest in parse_cubin(b):
+                c[name, target[1], digest] += 1
     return c, files
 
 
@@ -50,10 +54,10 @@ def main(argv=None):
     b, fb = kernels(argv[1])
     x, y = a - b, b - a
     print(f'kernels: cubins {fa} / {fb}, sections {sum(a.values())} / {sum(b.values())}, only in the first {sum(x.values())}, only in the second {sum(y.values())}')
-    for k in sorted(set(n for n, _ in x) | set(n for n, _ in y))[:12]:
-        print('  differs:', k[:160])
-    has_text_a = any(n.startswith('.text.') and h != EMPTY_SHA256 for n, h in a)
-    has_text_b = any(n.startswith('.text.') and h != EMPTY_SHA256 for n, h in b)
+    for name, sm in sorted({(n, sm) for n, sm, _ in x + y})[:12]:
+        print('  differs:', name[:160], sm)
+    has_text_a = any(n.startswith('.text.') and h != EMPTY_SHA256 for n, _, h in a)
+    has_text_b = any(n.startswith('.text.') and h != EMPTY_SHA256 for n, _, h in b)
     if fa == 0 or fb == 0 or not has_text_a or not has_text_b:
         print('  error: no nonempty .text.* kernel sections compared', file=sys.stderr)
         return 1

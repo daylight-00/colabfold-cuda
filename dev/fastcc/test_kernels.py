@@ -60,6 +60,27 @@ def make_elf64(sections, *, extended=False):
 
 
 class FastccKernelsTests(unittest.TestCase):
+    def test_section_comparison_keeps_sm_but_ignores_extraction_order(self):
+        mod = load_mod()
+
+        def counts(entries):
+            def extract(cmd, cwd=None, **kw):
+                for i, (sm, text, const) in enumerate(entries, 1):
+                    data = make_elf64([(".text.k", 1, text), (".nv.constant3", 1, const)])
+                    (Path(cwd) / f"test.sm_75.{i}.{sm}.cubin").write_bytes(data)
+            with mock.patch.object(mod.subprocess, "run", side_effect=extract):
+                return mod.kernels("test")[0]
+
+        a = ("sm_86", b"A", b"1")
+        b = ("sm_89", b"B", b"2")
+        base = counts([a, b])
+        self.assertEqual(base, counts([b, a]))
+        self.assertNotEqual(base, counts([("sm_86", b"B", b"1"), ("sm_89", b"A", b"2")]))
+        self.assertNotEqual(base, counts([("sm_86", b"A", b"2"), ("sm_89", b"B", b"1")]))
+        self.assertNotEqual(counts([a]), counts([("sm_90a", b"A", b"1")]))
+        with self.assertRaisesRegex(SystemExit, "cannot identify CUDA target"):
+            counts([("unknown", b"A", b"1")])
+
     def test_empty_cubins_fail_closed_instead_of_exiting_zero(self):
         mod = load_mod()
         with tempfile.TemporaryDirectory() as td:
@@ -80,7 +101,7 @@ class FastccKernelsTests(unittest.TestCase):
 
         def fake_cuobjdump(cmd, cwd=None, **kw):
             seen_cwds.append(Path(cwd))
-            (Path(cwd) / "1.cubin").write_bytes(cubin)
+            (Path(cwd) / "test.1.sm_89.cubin").write_bytes(cubin)
             return subprocess.CompletedProcess(cmd, 0)
 
         with tempfile.TemporaryDirectory() as td:
@@ -90,7 +111,7 @@ class FastccKernelsTests(unittest.TestCase):
                 counts, files = mod.kernels(str(a))
             self.assertEqual(files, 1)
             self.assertEqual(sum(counts.values()), 1)
-            (name, _), = counts.keys()
+            (name, _, _), = counts.keys()
             self.assertEqual(name, ".text.kernelA_H")
             self.assertEqual(len(seen_cwds), 1)
             self.assertFalse(seen_cwds[0].exists(), "extracted cubin temp dir leaked")
@@ -111,7 +132,7 @@ class FastccKernelsTests(unittest.TestCase):
                 payloads = iter([elf_a, elf_b])
 
                 def fake_cuobjdump(cmd, cwd=None, **kw):
-                    (Path(cwd) / "1.cubin").write_bytes(next(payloads))
+                    (Path(cwd) / "test.1.sm_89.cubin").write_bytes(next(payloads))
                     return subprocess.CompletedProcess(cmd, 0)
 
                 out, err = io.StringIO(), io.StringIO()
