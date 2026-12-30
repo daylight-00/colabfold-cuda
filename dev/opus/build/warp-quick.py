@@ -797,6 +797,17 @@ def upsplit(files, cold, active):
     drv = cold[target].decode()
     require(drv.count(HOOK) == 1, "Missing driver binding")
     shim = UP_SHIM
+    short_decls = ""
+    if "toma_short90::" in policy + launch:
+        # Keep the selector's static and the inline launcher's CUDA stub in the driver.
+        gate = "bool qbuild_short132On()"
+        up = ("void qbuild_launchUpSwigluE8_64x192(const uint8_t* x, const uint8_t* w, uint8_t* out, "
+              "int t, float si, float so, bool pdl, cudaStream_t stream)")
+        shim += gate + " { return toma_short90::short132On(); }\n"
+        shim += up + " { toma_short90::launchUpSwigluE8_64x192(x, w, out, t, si, so, pdl, stream); }\n"
+        short_decls = gate + ";\n" + up + ";\n"
+        policy = policy.replace("toma_short90::", "qbuild_")
+        launch = launch.replace("toma_short90::", "qbuild_")
     hacc = hacc8_host(files)
     if hacc:
         # Unlike a split build, the cold driver can inline every getter call.
@@ -834,7 +845,7 @@ extern void qbuild_map(CUtensorMap*,const void*,int,int,int,int);
 """
     wrappers += block(common, "#ifndef LF_TLS", "#endif")
     wrappers += block(common, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
-    wrappers += hacc
+    wrappers += hacc + short_decls
     wrappers += "\nnamespace upsw90 {\n"
     wrappers += block(s, "struct PParams {")
     wrappers += up_wres_decl(s)
