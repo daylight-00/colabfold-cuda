@@ -392,6 +392,8 @@ if [ -z "$dep" ] && [ "${src##*/}" = "${NVCC_STUB_FAIL:-none}" ]; then
 fi
 if grep -q '^#include <overlay.cuh>' "$src"; then
   hdr="${CPATH%%:*}/overlay.cuh"
+  if [ "${src##*/}" = af3.cu ]; then hdr="${CPATH%%:*}/./overlay.cuh"; fi
+  if [ "${STUB_SAVE:-}" = between ] && [ "${src##*/}" = tu_one.cu ] && [ -n "$dep" ]; then echo after_ > "$hdr"; fi
   [ -f "$hdr" ] || hdr="${CPATH#*:}/overlay.cuh"
   if [ -n "$inc" ] && [ -f "$inc/overlay.cuh" ]; then hdr="$inc/overlay.cuh"; fi
 fi
@@ -409,6 +411,7 @@ fi
 if [ -z "$dep" ]; then
   if [ -n "$has_b" ]; then echo has-b > "$out"
   elif [ -n "$hdr" ]; then cat "$hdr" > "$out"; else printf 'obj %s\n' "$src" > "$out"; fi
+  if [ "${STUB_SAVE:-}" = during ] && [ "${src##*/}" = af3.cu ]; then echo after_ > "$hdr"; fi
 fi
 EOF
 chmod +x "$SB4/bin/nvcc"
@@ -727,6 +730,37 @@ for name in decoder sampler; do
   [ "$(cat "$rf/rfd4p-featurise.stamp")" != "$before" ] ||
     { echo "FAIL: missed transitive rfd4p header $name.cuh" >&2; exit 1; }
   want4 "host-only edit to $name.cuh" 0 0 0
+done
+
+# 17. Save a shared external header after the driver reads it or between
+# units (including a driver hit). Serialise only this fixture.
+printf '#!/bin/sh\necho 1\n' > "$SB4/bin/nproc"
+chmod +x "$SB4/bin/nproc"
+export CPATH="$TMP/first:$TMP/second"
+for unit in af3 tu_one; do echo '#include <overlay.cuh>' >> "$SB4/af3/src/$unit.cu"; done
+for save in during between; do
+  for start in cold warm; do
+    rm -f "$SB4"/cf-af3*
+    echo before > "$TMP/first/overlay.cuh"
+    if [ "$start" = warm ]; then
+      run4 --incremental
+      unit=tu_one
+      [ "$save" != during ] || unit=af3
+      echo '// force one miss' >> "$SB4/af3/src/$unit.cu"
+    fi
+    if STUB_SAVE="$save" run4 --incremental; then
+      echo "FAIL: linked despite a save $save ($start)" >&2; exit 1
+    fi
+    if [ "$save" = during ]; then [ ! -e "$SB4/cf-af3.o.stamp" ]; fi
+    if [ "$start" = cold ]; then [ ! -e "$SB4/cf-af3" ]; else grep -qx before "$SB4/cf-af3"; fi
+    if [ "$start/$save" = warm/between ]; then want4 "earlier hit" 0 1 0; fi
+    [ "$(grep -c ' -M ' "$SB4/bin/nvcc.log")" = 3 ]
+    run4 --incremental
+    grep -qx after_ "$SB4/cf-af3.o"
+    grep -qx after_ "$SB4/cf-af3"
+    run4 --incremental
+    want4 "unchanged after $save ($start)" 0 0 0
+  done
 done
 
 echo "PASS test_build_sh"

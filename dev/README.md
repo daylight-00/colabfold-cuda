@@ -30,6 +30,9 @@ is open - kept as measurement logs.
 | copied trees, worktrees, several cards, or a sweep of `--define` switches | `source dev/fastcc/setup.sh <cache folder>` once in a clean shell, then `bash build.sh af3` as usual ([`dev/fastcc`](fastcc/README.md)); `setup.sh <cache folder> 90` builds as on an H100, on a machine without one |
 | one kernel edited in a large unit, for tests alone | `CFW_KERNELS=1 CFW_PARHOST=1 bash dev/fastbuild/fastbuild.sh af3` (needs LLVM 7.0.1; its machine code is not always the plain build's) |
 
+If you add a header earlier on `CPATH` during an incremental build, rerun the build.
+An object reused before the addition can still refer to the old header while later units see the new one.
+
 Look for a runtime switch first. A header that every unit includes, another compiler or other system headers rebuild everything; after changing
 the last two, start from a fresh cache or a build without `--incremental`. The slowest unit touched decides the time, not their number
 (`af3.cu` and the 4x4 attention units are the slow ones), so give a new kernel a small unit of its own. Before a whole build, compile

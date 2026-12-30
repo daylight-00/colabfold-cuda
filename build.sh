@@ -341,11 +341,9 @@ nvcc_option_hashes() {
   done
 }
 
-objstamp() {
-  [ "$nvcc_env_key" != uncached ] || return 1
-  local obj="$1" src="$2" dep="$3" text f found=""
-  shift 3
-  [ -s "$dep" ] && [ -s "$obj" ] || return 1
+dep_hashes() {
+  local src="$1" dep="$2" text f found=""
+  [ -s "$dep" ] || return 1
   # nvcc writes "target : src ...", including a space before the colon.
   # Fall back to compiling on an unknown format (including escaped paths).
   text="$(cat "$dep")" || return 1
@@ -358,10 +356,16 @@ objstamp() {
     [ "$src" -ef "$f" ] && found=1
   done
   [ -n "$found" ] || return 1
+  sha256sum -- "${files[@]}"
+}
+
+objstamp() {
+  local obj="$1" src="$2" hashes="$3"
+  shift 3
   {
     # nvcc can also get defines or host-compiler overrides from the environment without changing its dependency list.
     printf '%s\0' "$self_id" "$nvcc_bin" "$nvcc_id" "$nvcc_env_key" "$src" "$@" &&
-    sha256sum -- "$obj" "${files[@]}"
+    sha256sum -- "$obj" && cat "$hashes"
   } | sha256sum | cut -d' ' -f1
 }
 
@@ -373,21 +377,37 @@ compile_obj() {
     rm -f "$obj.stamp" && "$@" -c "$src" -o "$obj"
     return
   fi
+  local before="$snapshots/${obj##*/}.sha" cache=""
   rm -f "$dep" "$obj.building" "$obj.stamp.building" || return 1
-  if [ -s "$obj.stamp" ] && [ -s "$obj" ] &&
-     "$@" -M "$src" -MT qb-unit -MF "$dep" &&
-     sig="$(objstamp "$obj" "$src" "$dep" "$@")" && [ "$sig" = "$(cat "$obj.stamp")" ]; then
-    rm -f "$dep" || return 1
-    echo "up to date: $obj"
-    return 0
+  # Reuse the hit probe on a miss. A cold object needs the same baseline.
+  if [ "$nvcc_env_key" != uncached ] && "$@" -M "$src" -MT qb-unit -MF "$dep" &&
+     dep_hashes "$src" "$dep" > "$before"; then
+    cache=1
+    if [ -s "$obj.stamp" ] && [ -s "$obj" ] &&
+       sig="$(objstamp "$obj" "$src" "$before" "$@")" && [ "$sig" = "$(cat "$obj.stamp")" ]; then
+      rm -f "$dep" || return 1
+      echo "up to date: $obj"
+      return 0
+    fi
+  else
+    rm -f "$before" || return 1
   fi
   rm -f "$obj.stamp" "$dep" || return 1
   if ! "$@" -MD -MT qb-unit -MF "$dep" -c "$src" -o "$obj.building"; then
     rm -f "$obj.building" "$dep"
     return 1
   fi
+  if [ -n "$cache" ] && dep_hashes "$src" "$dep" > "$before.after"; then
+    if ! cmp -s "$before" "$before.after"; then
+      echo "Dependencies changed while compiling $src, please rebuild" >&2
+      rm -f "$obj.building" "$dep"
+      return 1
+    fi
+  else
+    cache=""
+  fi
   mv -f "$obj.building" "$obj" || return 1
-  if sig="$(objstamp "$obj" "$src" "$dep" "$@")"; then
+  if [ -n "$cache" ] && sig="$(objstamp "$obj" "$src" "$before" "$@")"; then
     printf '%s\n' "$sig" > "$obj.stamp.building" && mv -f "$obj.stamp.building" "$obj.stamp" || return 1
   else
     echo "Not caching $obj (no usable dependencies)"
@@ -504,6 +524,10 @@ for port in "${ports[@]}"; do
   # empty for another card)
   objs=(); for x in ${others[@]+"${others[@]}"}; do objs+=("$out.$(basename "$x" .cu).o"); done
   ( cd "$here/$port" && {
+      if [ -n "$incremental" ]; then
+        snapshots="$(mktemp -d "$here/.deps.XXXXXXXX")" || exit 1
+        trap 'rm -rf -- "$snapshots"' EXIT
+      fi
       subpids=(); cores=$(nproc 2>/dev/null || echo 2)
       compile_obj "$out.o" "src/$port.cu" $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} \
         --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
@@ -527,6 +551,15 @@ for port in "${ports[@]}"; do
            echo "FAILED $port: no featuriser object" >> "$log"; exit 1
          fi
          sleep 1; done \
+    && if [ -n "$incremental" ]; then
+         # A shared header can change between units, even after a hit. Recheck
+         # each distinct checksum/path pair against disk before the first link.
+         checks=("$snapshots"/*.sha)
+         if [ -f "${checks[0]-}" ]; then
+           LC_ALL=C sort -u "${checks[@]}" | sha256sum --quiet --check >> "$log" 2>&1 ||
+             { echo "Dependencies changed before linking $port, please rebuild" >> "$log"; exit 1; }
+         fi
+       fi \
     && if [ ${#cuda_link_libs[@]} -gt 0 ]; then
          g++ -Wl,--start-group "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} \
            "${cuda_link_libs[@]}" -lcublas -lcublasLt -lcudart_static -lrt -lpthread -ldl -Wl,--end-group \
