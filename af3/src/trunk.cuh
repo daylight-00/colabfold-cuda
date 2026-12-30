@@ -2,6 +2,7 @@
 // Transcribed from src/af3/trunk/{embedder,template,msa,pairformer,trunk}-reference.js.
 #pragma once
 #include "pairtrack.cuh"
+#include "capture_stream.cuh"
 #include "sharded.cuh"
 #include "constraints.cuh"
 #include "../../cpp/featurise/msa_draw.h"
@@ -2380,9 +2381,30 @@ __global__ void addBiasHeadsK(float* pl, const float* bias, size_t pairs, int he
     for (int h = 0; h < heads; ++h) pl[(size_t)h * pairs + p] += b;
   }
 }
+// Project the next pair into the other logits buffer before waiting for the previous single.
+// Pass zero sizes the same private buffers on the main stream. Only capture forks work.
+struct SingleOverlap {
+  CaptureStream* side;
+  bool capturing, pending = false;
+  int slot = 0;
+
+  void join() {
+    if (pending) { side->join(); pending = false; }
+  }
+  CaptureStream* fork() {
+    if (!capturing) return nullptr;
+    join();
+    CK(cudaEventRecord(side->start, STREAM));
+    pending = true;
+    return side;
+  }
+  ~SingleOverlap() { join(); }
+};
+
 template <class T>
 void singleTrack(float* single, const float* pair, const float* seqMask, int n, int C, int Cs,
-                 const std::string& B, const float* extraBias = nullptr, int shardLo = -1) {
+                 const std::string& B, const float* extraBias = nullptr, int shardLo = -1,
+                 SingleOverlap* overlap = nullptr) {
   // shardLo >= 0: several GPUs on a sharded pair (sharded.cuh) - `pair` is this rank's slab, rows from shardLo; the
   // query-row blocks are this rank's rows, their outputs all-gathered
   // a bf16 pair (PAIR16) is read here only for the pair logits; everything else is the f32 single
@@ -2474,7 +2496,17 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
     singleTransition();
     return;
   }
-  float* pl = scratch<float>("st.pl", pairs * heads);
+  struct PrivateScratch {
+    bool saved = SINGLE_SCRATCH;
+    explicit PrivateScratch(bool active) { SINGLE_SCRATCH = active; }
+    ~PrivateScratch() { SINGLE_SCRATCH = saved; }
+  } privateScratch(overlap != nullptr);
+  const char* logitsName = "st.pl";
+  if (overlap) {
+    logitsName = overlap->slot ? "st.pl1" : "st.pl0";
+    overlap->slot ^= 1;
+  }
+  float* pl = scratch<float>(logitsName, pairs * heads);
   bool fused = false, extraFused = false;
   if constexpr (std::is_same_v<T, half>) {
     if (C == 128 && heads == 16) {     // one kernel: LN, the projection, the head-major layout
@@ -2504,6 +2536,7 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
     logitsLayoutK<<<blocks(pairs * heads), 256, 0, STREAM>>>(flat, pl, pairs, heads);
   }
   if (extraBias && !extraFused) addBiasHeadsK<<<blocks((pairs & 3) == 0 ? (pairs >> 2) : pairs), 256, 0, STREAM>>>(pl, extraBias, pairs, heads);
+  CaptureBranch branch(overlap ? overlap->fork() : nullptr, /*deferJoin=*/true);
   // the scores' and probabilities' rows padded to a multiple of 8 in f16, and P V's K with them (P's padded columns
   // and qkvg's padded rows zero): at a token count that is not one, cuBLAS took both GEMMs on its align-1 kernels
   const int ldn = std::is_same_v<T, half> ? (n + 7) / 8 * 8 : n;
@@ -2539,7 +2572,8 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
 
 template <class T>
 void pairformerBlockAt(float* pair, float* single, const float* pairMask, const float* seqMask, int n, int C,
-                       int Cs, const std::string& B, bool swap, bool divide, const float* extraBias = nullptr) {
+                       int Cs, const std::string& B, bool swap, bool divide, const float* extraBias = nullptr,
+                       SingleOverlap* overlap = nullptr) {
   if (M.flag("trunk.dialect.parallelPairformer")) {
     // the single track reads the pair ENTERING the block: kept in par.base by the pair updates
     parallelPairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, { PairUpdate::TriOut, PairUpdate::TriIn,
@@ -2550,10 +2584,10 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
     return;
   }
   pairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, shortPair((size_t)n * n, C));
-  singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias); stage("single");
+  singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, overlap); stage("single");
 }
 template <class T>
-void pairformerBlock(Trunk& t, int k) {
+void pairformerBlock(Trunk& t, int k, SingleOverlap* overlap) {
   if (sharded(t)) {        // several GPUs: this rank's slab
     const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
     sh::pairUpdates<T>(*t.zS, t.zTS, "sh.zT", t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
@@ -2561,7 +2595,7 @@ void pairformerBlock(Trunk& t, int k) {
     return;
   }
   pairformerBlockAt<T>(t.pair, t.single, t.pairMask, t.seqMask, t.n, t.C, t.Cs,
-                       "trunk.pairformerBlocks." + std::to_string(k), t.swap, t.divide);
+                       "trunk.pairformerBlocks." + std::to_string(k), t.swap, t.divide, nullptr, overlap);
 }
 
 // Mol-1's width adapters (PairformerWidthAdapter): pair rows through a bias-free linear into a pair of another width
@@ -2806,7 +2840,8 @@ inline std::vector<float> contactProbabilitiesSharded(Trunk& t) {
 
 // The whole trunk pass. `onSeam(name, ptr, n)` sees the oracle's seams.
 template <class T>
-void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size_t)>& onSeam) {
+void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size_t)>& onSeam,
+              CaptureStream* side = nullptr) {
   embed<T>(t, onSeam); stage("embed"); memReport("  trunk: embedded");
   size_t pairs = (size_t)t.n * t.n;
   // on a card short of room, the embedder's and template stack's scratch given back before the MSA
@@ -2899,7 +2934,12 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     onSeam("single", t.single, (size_t)t.n * t.Cs);
     return;
   }
-  for (int k = 0; k < blocks_; ++k) pairformerBlock<T>(t, k);
+  {
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    if (side) CK(cudaStreamIsCapturing(STREAM, &status));
+    SingleOverlap overlap{side, status == cudaStreamCaptureStatusActive};
+    for (int k = 0; k < blocks_; ++k) pairformerBlock<T>(t, k, side ? &overlap : nullptr);
+  }
   PAIR16 = false;
   memReport("  trunk: pairformer");
   // ...and the pair track's own, before the next pass's template stack allocates beside it: held, they

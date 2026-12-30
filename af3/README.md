@@ -185,6 +185,8 @@ than fetched. Folds are byte-identical either way.
 | `--parallel-transition` | Native RF3 server only, with `--fast --no-fp8` and stage timing off. Overlap the independent transition and attention in captured denoiser steps. Requires an additional 64 MiB cuBLAS workspace. |
 | `--profile` | the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's `extras/CUPTI/lib64`) |
 
+On a single Ada GPU, `--conditioning-per-step --fast --no-fp8` also enables trunk overlap for eligible AF3 and RF3 jobs below 200 tokens with at least seven recycles. The first pass sizes the buffers for graph capture on the second pass. Single-track attention and transition can then run alongside the next block's pair updates. The side stream reuses the 64 MiB workspace from `--parallel-transition` when available. Stage timing, a positive `--memory` cap or insufficient headroom keeps the ordinary trunk schedule.
+
 ### Many folds
 
 - `--batch=<file>` folds every line of `<file>` (`<out.pdb> <input flags>`, quoted as a shell would; the command's

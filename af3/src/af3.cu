@@ -290,8 +290,11 @@ static int foldMain(int argc, char** argv) {
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
   { void* ws; CK(cudaMalloc(&ws, 64 << 20)); CB(cublasSetWorkspace(H, ws, 64 << 20)); }   // graph capture needs it
-  std::unique_ptr<TransitionStream> transition;
-  if (parallelTransition) transition = std::make_unique<TransitionStream>();
+  std::unique_ptr<CaptureStream> side;
+  if (parallelTransition) {
+    side = CaptureStream::create();
+    if (!side) { fprintf(stderr, "--parallel-transition: no workspace for a second stream\n"); return 1; }
+  }
   // cuBLAS's first GEMM costs ~70 ms (its library loads lazily) and each new kernel family a few
   // more: a thread pays that with a few small GEMMs of the kinds a fold runs, while this one puts
   // the weights on the device
@@ -630,13 +633,21 @@ static int foldMain(int argc, char** argv) {
     // Each seed group needs fresh counters and a new time origin, including in --serve.
     if (STAGES) { STAGE_MS.clear(); stage(nullptr); }
     auto f0 = clock();
-    // A recycle pass is ~1000 launches with identical shapes and pointers, so from the second pass on
-    // it replays as one CUDA graph, captured from that pass (the first has sized every scratch buffer)
+    // Reuse the RF3 transition stream when present. The first pass sizes both logits slots
+    // for short, fixed-shape Ada server jobs. Keep the eager recycle on other paths.
+    CaptureStream* trunkSide = nullptr;
+    if (perStepConditioning && fast && proc().noFp8 && GRAPHS && !STAGES && !trunkOracle &&
+        mg::WORLD == 1 && ccOf() == 89 && memoryGB == 0 && recycles >= 7 && t.n < 200 &&
+        !t.native && !t.mcOn && !RF3_BF16_RESIDUALS && !M.flag("trunk.dialect.parallelPairformer") &&
+        !shortPair(pairs, t.C) && roomFor((side ? 0 : CaptureStream::bytes) + (64 << 20))) {
+      if (!side) side = CaptureStream::create();
+      trunkSide = side.get();
+    }
     auto recyclePass = [&]() {
       if (!t.inPlaceRecycle)        // (in place, the pair already is the recycled pair: see embed)
         CK(cudaMemcpyAsync(t.prevPair, t.pair, pairs * t.C * (t.p16 ? 2 : 4), cudaMemcpyDeviceToDevice, STREAM));
       CK(cudaMemcpyAsync(t.prevSingle, t.single, (size_t)t.n * t.Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
-      if (fast) runTrunk<half>(t, none); else runTrunk<float>(t, none);
+      if (fast) runTrunk<half>(t, none, trunkSide); else runTrunk<float>(t, none);
     };
     cudaGraphExec_t trunkGraph = nullptr;
     // --frames: each pass's contact map too (the page shows the trunk's after every recycle, before the
@@ -690,7 +701,9 @@ static int foldMain(int argc, char** argv) {
       t.pass = pass;
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       if (pass == 0) {
-        if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
+        if (trunkSide) SCRATCH_ASKED.clear();
+        if (fast) runTrunk<half>(t, trunkOracle ? seam : none, trunkSide); else runTrunk<float>(t, trunkOracle ? seam : none);
+        recycledEagerly = trunkSide != nullptr;
         afterPass(pass); if (converged(pass)) break; continue;
       }
       // (capturing and instantiating costs ~15 ms and a replayed pass saves ~2 ms at 68 tokens, more
@@ -879,7 +892,7 @@ static int foldMain(int argc, char** argv) {
     const bool pairParked = !structural && dP == nullptr;
     auto prepare = [&] {
     df = prepareDiffusion(dS, dP, dTf, dSeq, nD, structural ? st.pair16 : TRUNK_PAIR16);
-    df.transition = transition.get();
+    df.transition = parallelTransition ? side.get() : nullptr;
     // (several GPUs, the diffusion run whole on each: the gathered pair is read by nothing past its preparation - the
     // confidence head reads this rank's slab - so it goes now, not parked to the host where the card is short: on 8
     // ranks that was 8 x 9 GB pinned at once at 5928 tokens)

@@ -17,12 +17,21 @@ def run(binary, args, root, flags):
         common = ["--steps=100", "--recycles=10", "--update=euler", "--schedule=karras"] if af3 else [
             "--steps=50", "--recycles=9"]
         digests = []
-        cases = [(args.input_a, "42", 8), (args.input_b, "100", 8), (args.input_a, "42", 8),
-                 (args.input_b, "42", 1), (args.input_b, "42,100", 2), (args.input_a, "42", 8)]
-        for i, (data, seeds, samples) in enumerate(cases, 1):
+        cases = [(args.input_a, "42", 8, common), (args.input_b, "100", 8, common),
+                 (args.input_a, "42", 8, common), (args.input_b, "42", 1, common),
+                 (args.input_b, "42,100", 2, common)]
+        if args.graph:
+            # Exercise a short eager recycle and a rejected job before returning to graph replay.
+            eager = ["--recycles=2" if opt.startswith("--recycles=") else opt for opt in common]
+            cases.extend([(args.input_a, "42", 1, eager), (args.input_b, None, None, None)])
+        cases.append(cases[0])
+        for i, (data, seeds, samples, settings) in enumerate(cases, 1):
             out = root / str(i)
             out.mkdir()
-            lines = [str(data), f"--out={out}/fold.cif", *common, f"--samples={samples}", f"--seeds={seeds}"]
+            if settings is None:
+                lines = [str(data), "--invalid-serve-probe"]
+            else:
+                lines = [str(data), f"--out={out}/fold.cif", *settings, f"--samples={samples}", f"--seeds={seeds}"]
             tmp = queue / "pending"
             tmp.write_text("\n".join(lines) + "\n")
             tmp.rename(queue / f"{i:03}.job")
@@ -32,6 +41,10 @@ def run(binary, args, root, flags):
                 if server.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError(f"{binary}, job {i} did not finish")
                 time.sleep(0.005)
+            if settings is None:
+                if done.read_text().strip() != "1" or server.poll() is not None:
+                    raise RuntimeError(f"{binary} failed to reject an invalid request cleanly")
+                continue
             if done.read_text().strip() != "0":
                 raise RuntimeError((queue / f"{i:03}.log").read_text()[-2000:])
             # Read as soon as .done is visible, before closing the server or starting another request.

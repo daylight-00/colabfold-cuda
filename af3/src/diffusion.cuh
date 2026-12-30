@@ -3,6 +3,7 @@
 // and diffusion-sampler.js.
 #pragma once
 #include "atom.cuh"
+#include "capture_stream.cuh"
 #include "sharded.cuh"
 
 constexpr float SIGMA_DATA = 16.f;
@@ -1266,58 +1267,8 @@ inline void diffusionSharedBuffers(int n) {
   mg::shared("sh.dt.act", (size_t)n * C * 4);
   mg::shared("sh.dn.upd", (size_t)n * (int)M.meta("batch.dense") * 3 * 4);
 }
-// RF3's attention and transition read independent outputs of the same normalization.
-// Use separate cuBLAS workspaces while both branches of a captured step are live.
-struct TransitionStream {
-  cudaStream_t stream;
-  cublasHandle_t handle;
-  cudaEvent_t start, done;
-  void* workspace;
-
-  TransitionStream() {
-    CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    CB(cublasCreate(&handle));
-    CB(cublasSetStream(handle, stream));
-    cublasMath_t mode;
-    CB(cublasGetMathMode(H, &mode));
-    CB(cublasSetMathMode(handle, mode));
-    CK(lfMalloc(&workspace, 64 << 20));
-    CB(cublasSetWorkspace(handle, workspace, 64 << 20));
-    CK(cudaEventCreateWithFlags(&start, cudaEventDisableTiming));
-    CK(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
-  }
-  TransitionStream(const TransitionStream&) = delete;
-  TransitionStream& operator=(const TransitionStream&) = delete;
-  ~TransitionStream() {
-    CB(cublasDestroy(handle));
-    CK(cudaEventDestroy(start));
-    CK(cudaEventDestroy(done));
-    CK(cudaStreamDestroy(stream));
-    CK(lfFree(workspace));
-  }
-};
-
-struct TransitionScope {
-  TransitionStream* side;
-  explicit TransitionScope(TransitionStream* s) : side(s) {
-    if (!side) return;
-    CK(cudaStreamWaitEvent(side->stream, side->start, 0));
-    std::swap(STREAM, side->stream);
-    std::swap(H, side->handle);
-  }
-  TransitionScope(const TransitionScope&) = delete;
-  TransitionScope& operator=(const TransitionScope&) = delete;
-  ~TransitionScope() {
-    if (!side) return;
-    std::swap(H, side->handle);
-    std::swap(STREAM, side->stream);
-    CK(cudaEventRecord(side->done, side->stream));
-    CK(cudaStreamWaitEvent(STREAM, side->done, 0));
-  }
-};
-
 template <class T>
-void diffusionTransformer(float* act, const float* cond, const float* mask, int n, TransitionStream* side = nullptr) {
+void diffusionTransformer(float* act, const float* cond, const float* mask, int n, CaptureStream* side = nullptr) {
   const std::string Tn = "diffusion.transformer";
   TransformerCache& tc = TCACHE;
   int C = (int)M.meta(Tn + ".channels"), Cc = (int)M.meta(Tn + ".condChannels");
@@ -1471,7 +1422,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       gatedAddAdaLn<T>(at(act, C), at(att, C), at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), krows, C, n, false);
     }
     bool up; std::string w1 = upGatedTransition1(B, C, I, up);
-    TransitionScope transition(side);
+    CaptureBranch transition(side);
     if (grows) {
       linear<T, T>(at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
       swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
@@ -1772,7 +1723,7 @@ struct DiffusionFold {
   const float *trunkSingle, *trunkPair, *targetFeat, *seqMask;
   int n;
   EncoderOut enc; DecoderCache dec;
-  TransitionStream* transition = nullptr;
+  CaptureStream* transition = nullptr;
   cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0;
   const float* eagerInput = nullptr; int eagerNs = 0;   // the shape the last eager (allocating) call ran at
   // every step's single conditioning and its embedding projection, computed in one batch before
@@ -1951,7 +1902,7 @@ __global__ void gatherAtomRowsK(PeerAct pa, float* __restrict__ x, int n, int de
   const size_t at = (size_t)token * dense * 3 + t % ((size_t)dense * 3);
   x[at] = pa.p[r][at];
 }
-inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float noiseLevel, TransitionStream* side = nullptr) {
+inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float noiseLevel, CaptureStream* side = nullptr) {
   int n = f.n, dense = (int)M.meta("batch.dense");
   size_t atoms = (size_t)n * dense, total = atoms * NS;
   stage(nullptr);

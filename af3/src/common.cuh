@@ -2,7 +2,7 @@
 #pragma once
 #include <cublas_v2.h>
 #include <cublasLt.h>
-#include <cuda_bf16.h>
+#include "bf16.cuh"
 #include <cerrno>
 #include <charconv>
 #include <dirent.h>
@@ -2131,7 +2131,10 @@ inline void scribbleSlots(const char* family, const std::string& name) {
   SCRIBBLE_LAST = family;
 }
 #endif
+// A captured single track can outlive its block's pair updates. Keep its scratch out of shared slots.
+inline LF_TLS bool SINGLE_SCRATCH = false;
 template <class T> T* scratch(const std::string& name, size_t n, bool fatal = true) {
+  if (SINGLE_SCRATCH) return scratchNamed<T>("side." + name, n, fatal);
   const char* family = sharedFamily(name, n * sizeof(T));
   if (!family) return scratchNamed<T>(name, n, fatal);
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
@@ -2676,20 +2679,6 @@ inline void warmSegmentHalf(int seg) {
       return;
     }
 }
-__global__ void toBf16WK(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, size_t n) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if ((n & 3) == 0 && (((uintptr_t)in & 15) == 0) && (((uintptr_t)out & 7) == 0)) {
-    size_t n4 = n >> 2;
-    if (t < n4) {
-      float4 v = __ldg(reinterpret_cast<const float4*>(in) + t);
-      __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y), b = __floats2bfloat162_rn(v.z, v.w);
-      uint2 u; u.x = *reinterpret_cast<uint32_t*>(&a); u.y = *reinterpret_cast<uint32_t*>(&b);
-      reinterpret_cast<uint2*>(out)[t] = u;
-    }
-    return;
-  }
-  if (t < n) out[t] = __float2bfloat16(in[t]);
-}
 // a weight's bf16 copy (a GEMM whose operands and output are bf16: a product accumulated straight into a bf16 pair)
 inline const __nv_bfloat16* Wbf(const std::string& k) {
   if (M.has(k) && M.at(k).kind == 'b') {
@@ -2717,8 +2706,7 @@ inline const __nv_bfloat16* Wbf(const std::string& k) {
   CK(cudaStreamIsCapturing(STREAM, &cap));
   __nv_bfloat16* b = cap == cudaStreamCaptureStatusNone ? poolAllocT<__nv_bfloat16>(n) : dallocT<__nv_bfloat16>(n);
   if (cap == cudaStreamCaptureStatusNone) pooled.insert(b);
-  size_t nbf = ((n & 3) == 0 && (((uintptr_t)f & 15) == 0) && (((uintptr_t)b & 7) == 0)) ? (n >> 2) : n;
-  toBf16WK<<<blocks(nbf), 256, 0, STREAM>>>(f, b, n);
+  packBf16(f, b, n, STREAM);
   return cache[k] = b;
 }
 inline const half* Wh(const std::string& k) {
