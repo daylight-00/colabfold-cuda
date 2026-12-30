@@ -182,6 +182,7 @@ than fetched. Folds are byte-identical either way.
 | `--mem` | the device memory in use at each phase, and the largest scratch buffers |
 | `--stages` | time each stage and disable graph capture |
 | `--conditioning-per-step` | For native `cf-af3 - --serve=<dir>` with `--family=af3` or `--family=rosettafold3`, compute diffusion conditioning at each step as in `--stages`. Omit `--stages` to allow CUDA graph capture. |
+| `--parallel-transition` | Native RF3 server only, with `--fast --no-fp8` and stage timing off. Overlap the independent transition and attention in captured denoiser steps. Requires an additional 64 MiB cuBLAS workspace. |
 | `--profile` | the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's `extras/CUPTI/lib64`) |
 
 ### Many folds

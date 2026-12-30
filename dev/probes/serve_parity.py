@@ -7,11 +7,11 @@ import tempfile
 import time
 
 
-def run(binary, args, root):
+def run(binary, args, root, flags):
     queue = root / "queue"
     queue.mkdir(parents=True)
     server = subprocess.Popen([binary, "-", f"--bundle={args.bundle}", f"--family={args.family}",
-                               "--fast", "--no-fp8", f"--serve={queue}", "--stages"])
+                               "--fast", "--no-fp8", f"--serve={queue}", *flags])
     try:
         af3 = args.family == "af3"
         common = ["--steps=100", "--recycles=10", "--update=euler", "--schedule=karras"] if af3 else [
@@ -58,10 +58,19 @@ def main():
     for flag in ["bundle", "before", "after", "input-a", "input-b"]:
         parser.add_argument("--" + flag, required=True, type=lambda path: Path(path).resolve(strict=True))
     parser.add_argument("--timeout", type=float, default=180)
+    parser.add_argument("--graph", action="store_true",
+                        help="compare the timed baseline to per-step conditioning with graph capture")
+    parser.add_argument("--parallel-transition", action="store_true",
+                        help="overlap RF3 transitions on the graph arm")
     args = parser.parse_args()
+    if args.parallel_transition and (not args.graph or args.family != "rosettafold3"):
+        parser.error("--parallel-transition requires --graph and --family rosettafold3")
+    flags = ["--conditioning-per-step"] if args.graph else ["--stages"]
+    if args.parallel_transition:
+        flags.append("--parallel-transition")
     with tempfile.TemporaryDirectory() as tmp:
-        before = run(args.before, args, Path(tmp) / "before")
-        after = run(args.after, args, Path(tmp) / "after")
+        before = run(args.before, args, Path(tmp) / "before", ["--stages"])
+        after = run(args.after, args, Path(tmp) / "after", flags)
         for i, (a, b) in enumerate(zip(before, after), 1):
             changed = sorted(name for name in a.keys() | b.keys() if a.get(name) != b.get(name))
             if changed:

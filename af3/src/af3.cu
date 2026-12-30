@@ -147,7 +147,7 @@ static int foldMain(int argc, char** argv) {
                             // is a thread of this process that always ends in model.idx or model.failed, and an MMseqs2
                             // queue can outlast any timeout
   double memoryGB = 0;
-  bool perStepConditioning = false;
+  bool perStepConditioning = false, parallelTransition = false;
   std::string serveDir;     // --serve=DIR: stay up, the weights resident, folding each job dropped in DIR
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
   { bool ex = false, fa = false;
@@ -157,6 +157,7 @@ static int foldMain(int argc, char** argv) {
   for (int i = 2; i < argc; ++i) {
     if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact")) {}   // (above)
     else if (!strcmp(argv[i], "--stages")) STAGES = true;
+    else if (!strcmp(argv[i], "--parallel-transition")) parallelTransition = true;
     else if (!strcmp(argv[i], "--conditioning-per-step")) perStepConditioning = true;
     else if (!strcmp(argv[i], "--fold")) {}    // (accepted: every fold folds - the worker, the gates and the standalone pass it)
     else if (!strcmp(argv[i], "--profile")) profile = true;
@@ -190,6 +191,10 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;
     else if (!strcmp(argv[i], "--detach-output")) {}                              // (read below)
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }     // (as af2 and ef2 refuse one)
+  }
+  if (parallelTransition && (serveDir.empty() || family != "rosettafold3" || !fast || !proc().noFp8 || STAGES)) {
+    fprintf(stderr, "--parallel-transition needs --serve --family=rosettafold3 --fast --no-fp8 without --stages\n");
+    return 1;
   }
   if (perStepConditioning && (serveDir.empty() || (family != "af3" && family != "rosettafold3"))) {
     fprintf(stderr, "--conditioning-per-step requires --serve with --family=af3 or --family=rosettafold3\n");
@@ -285,6 +290,8 @@ static int foldMain(int argc, char** argv) {
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
   { void* ws; CK(cudaMalloc(&ws, 64 << 20)); CB(cublasSetWorkspace(H, ws, 64 << 20)); }   // graph capture needs it
+  std::unique_ptr<TransitionStream> transition;
+  if (parallelTransition) transition = std::make_unique<TransitionStream>();
   // cuBLAS's first GEMM costs ~70 ms (its library loads lazily) and each new kernel family a few
   // more: a thread pays that with a few small GEMMs of the kinds a fold runs, while this one puts
   // the weights on the device
@@ -872,6 +879,7 @@ static int foldMain(int argc, char** argv) {
     const bool pairParked = !structural && dP == nullptr;
     auto prepare = [&] {
     df = prepareDiffusion(dS, dP, dTf, dSeq, nD, structural ? st.pair16 : TRUNK_PAIR16);
+    df.transition = transition.get();
     // (several GPUs, the diffusion run whole on each: the gathered pair is read by nothing past its preparation - the
     // confidence head reads this rank's slab - so it goes now, not parked to the host where the card is short: on 8
     // ranks that was 8 x 9 GB pinned at once at 5928 tokens)
