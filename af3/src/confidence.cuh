@@ -536,9 +536,7 @@ inline void foldDualOutputs() {
 // pTM and ipTM off the PAE logits' per-pair GLOBAL TM terms: the best anchor's mean over the pairs it selects (ipTM:
 // other chains only), the anchors the tokens with frames (tokenFrameMask; AF3's pae_single_mask). shared/heads/tm-score.js.
 // out.tmTerm takes the INTERFACE terms (chain): what the chain-level scores are reduced from
-inline void confidenceTm(ConfidenceOut& out, const std::vector<float>& term, std::vector<float> chain, const float* seqMask, int n) {
-  std::vector<float> seqBuf;
-  const float* seq = hostSeqMask(seqMask, n, seqBuf);
+inline void confidenceTmHost(ConfidenceOut& out, const float* term, std::vector<float> chain, const float* seq, int n) {
   const int* asym = M.i("batch.asymId");
   const std::vector<char> frame = tokenFrameMask(n);
   auto reduce = [&](bool interOnly) {
@@ -558,9 +556,14 @@ inline void confidenceTm(ConfidenceOut& out, const std::vector<float>& term, std
   out.ptm = reduce(false); out.iptm = familyIptm(reduce(true));     // (protenix's: one chain's ipTM is 0, scores.cuh)
   out.tmTerm = std::move(chain);
 }
+inline void confidenceTm(ConfidenceOut& out, const std::vector<float>& term, std::vector<float> chain, const float* seqMask, int n) {
+  std::vector<float> seqBuf;
+  confidenceTmHost(out, term.data(), std::move(chain), hostSeqMask(seqMask, n, seqBuf), n);
+}
+
 // pLDDT off the head's single (and its mean over real atoms); headNorm the head's LayerNorm-or-none
 template <class HN>
-inline void confidencePlddt(ConfidenceOut& out, const float* single, int n, int Cs, HN&& headNorm) {
+inline void confidencePlddt(ConfidenceOut& out, const float* single, int n, int Cs, HN&& headNorm, float* pinned = nullptr) {
   const std::string P = "confidence";
   const int dense = std::min((int)M.meta("batch.dense"), 24);     // (the head's slots; a wider token: finishConfidencePlddt)
   const int PB = 50;
@@ -580,8 +583,8 @@ inline void confidencePlddt(ConfidenceOut& out, const float* single, int n, int 
     linear<float, float>(sln, pl, n, Cs, dense * PB, P + ".plddtLogits");
   float* plddt = scratch<float>("conf.plddt", (size_t)n * dense);
   expectationK<<<blocks((size_t)n * dense), 256, 0, STREAM>>>(pl, plddt, nullptr, (size_t)n * dense, PB, dpc, 0, 100.f);
-  out.plddt.resize((size_t)n * dense);
-  CK(cudaMemcpyAsync(out.plddt.data(), plddt, (size_t)n * dense * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  if (!pinned) out.plddt.resize((size_t)n * dense);
+  CK(cudaMemcpyAsync(pinned ? pinned : out.plddt.data(), plddt, (size_t)n * dense * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
 }
 inline void finishConfidencePlddt(ConfidenceOut& out, int n, int dense) {
   if (dense > 24) {           // (boltz2's large modified residues; its pLDDT is the token's, the same in every slot)
@@ -610,10 +613,61 @@ inline void finishConfidencePlddt(ConfidenceOut& out, int n, int dense) {
   for (size_t i = 0; i < out.plddt.size(); ++i) if (mask[i]) { sum += out.plddt[i]; count += 1; }
   out.meanPlddt = sum / std::max(count, 1.0);
 }
+// Each sample owns its input and output slices until the batch's host futures join.
+// The event follows all four readbacks on the same stream that reuses the device buffers.
+struct ConfidenceSlot {
+  float *beta, *plddt, *tm, *chain, *pae;
+  cudaEvent_t ready = nullptr;
+
+  void finish(ConfidenceOut& out, int n, int dense, const float* seq) const {
+    CK(cudaEventSynchronize(ready));
+    out.plddt.assign(plddt, tm);
+    out.pae.assign(pae, pae + (size_t)n * n);
+    finishConfidencePlddt(out, n, dense);
+    confidenceTmHost(out, tm, std::vector<float>(chain, pae), seq, n);
+  }
+};
+
+struct ConfidenceBatch {
+  std::vector<ConfidenceSlot> slots;
+  std::vector<float> seqBuf;
+  const float* seq = nullptr;
+  float* pin = nullptr;
+  ConfidenceBatch() = default;
+  ConfidenceBatch(const ConfidenceBatch&) = delete;
+  ConfidenceBatch& operator=(const ConfidenceBatch&) = delete;
+
+  void prepare(size_t count, int n, int dense, const float* seqMask) {
+    const size_t pairs = (size_t)n * n, stride = 3 * pairs + (size_t)n * (dense + 3);
+    if (!stride || count > (32u << 20) / sizeof(float) / stride) return;
+    cudaError_t err = lfMallocHost(&pin, count * stride * sizeof(float));
+    if (err == cudaErrorMemoryAllocation) { cudaGetLastError(); return; }
+    CK(err);
+    seq = hostSeqMask(seqMask, n, seqBuf);
+    slots.resize(count);
+    for (size_t k = 0; k < count; ++k) {
+      auto& s = slots[k];
+      s.beta = pin + k * stride;
+      s.plddt = s.beta + 3 * n;
+      s.tm = s.plddt + (size_t)n * dense;
+      s.chain = s.tm + pairs;
+      s.pae = s.chain + pairs;
+      CK(cudaEventCreateWithFlags(&s.ready, cudaEventDisableTiming));
+    }
+  }
+  ~ConfidenceBatch() {
+    if (!pin) return;
+    // Also covers a partially submitted sample on exception.
+    CK(cudaStreamSynchronize(STREAM));
+    for (auto& s : slots) if (s.ready) CK(cudaEventDestroy(s.ready));
+    CK(lfFreeHost(pin));
+  }
+};
+
 inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSingle, const float* targetFeat,
                                     const float* pseudoBeta, const float* seqMask, const float* pairMask, int n,
                                     bool consumeTrunkPair = false, const std::function<void()>& trunkPairRead = {},
-                                    bool needPde = true, bool* projected = nullptr) {
+                                    bool needPde = true, bool* projected = nullptr, ConfidenceSlot* slot = nullptr) {
   // trunkPairRead: called once the trunk's pair has been read for the last time here (copied, or re-embedded), so a
   // caller short of room can move it off the card for the rest of the head (af3.cu parks it in host memory)
   const std::string P = "confidence";
@@ -831,6 +885,14 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   }
   // pTM and ipTM off the PAE logits: per pair the expected TM term, then the best anchor's
   // mean over the pairs it selects (ipTM: other chains only). shared/heads/tm-score.js.
+  if (slot) {
+    confidencePlddt(out, single, n, Cs, headNorm, slot->plddt);
+    CK(cudaMemcpyAsync(slot->tm, tmTerm, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaMemcpyAsync(slot->chain, tmChain, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaMemcpyAsync(slot->pae, pae, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaEventRecord(slot->ready, STREAM));
+    return out;
+  }
   confidencePlddt(out, single, n, Cs, headNorm);
   std::vector<float> tmHost(pairs), chainHost(pairs);
   out.pae.resize(pairs);

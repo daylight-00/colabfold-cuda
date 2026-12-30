@@ -1145,7 +1145,11 @@ static int foldMain(int argc, char** argv) {
     struct SampleDone { ConfidenceOut ck; std::vector<float> xk; uint64_t sd; int sk, k; std::string path;
                         StructureScores ss; double score; };
     std::vector<std::unique_ptr<SampleDone>> done;
-    std::vector<std::future<void>> hostWork;
+    ConfidenceBatch readback;
+    if (regular && cn > 1 && mg::WORLD == 1 && !structural && shardedConf.empty() &&
+        dense <= 24 && nD == t.n && !shortPair((size_t)t.n * t.n, t.C))
+      readback.prepare(cn, t.n, dense, t.seqMask);
+    std::vector<std::future<void>> hostWork;  // destroyed before readback and done on any exit
     bool projected = false;
     const auto& atoms = foldAtoms();
     if (contactJob.valid()) contactText = contactJob.get();
@@ -1154,14 +1158,17 @@ static int foldMain(int argc, char** argv) {
       std::vector<float> xk(xs.begin() + k * atoms3, xs.begin() + (k + 1) * atoms3);
       auto s1 = clock();
       // pseudo-beta off the structure, then the confidence head
-      std::vector<float> beta((size_t)nD * 3);
+      ConfidenceSlot* slot = readback.slots.empty() ? nullptr : &readback.slots[k];
+      const size_t betaCount = (size_t)nD * 3;
+      std::vector<float> tempBeta(slot ? 0 : betaCount);
+      float* beta = slot ? slot->beta : tempBeta.data();
       // (rf3's head too: its distance embedding reads atomworks' representative atom - CB, CA for glycine, C4/C2 for a
       // nucleotide - which is this pseudo-beta; it read CA here, pae 0.11 / pde 0.16 off stock RF3 on a plain protein,
       // sokrypton/alphafold3 cc727dd. confidenceCaDgram keeps rf3's own binning)
       for (int r = 0; r < nD; ++r) for (int a = 0; a < 3; ++a)
         beta[r * 3 + a] = pbMask[r] ? xk[(size_t)pbIdx[r] * 3 + a] : 0.f;
-      float* dBeta = scratch<float>("conf.beta", beta.size());
-      CK(cudaMemcpyAsync(dBeta, beta.data(), beta.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+      float* dBeta = scratch<float>("conf.beta", betaCount);
+      CK(cudaMemcpyAsync(dBeta, beta, betaCount * sizeof(float), cudaMemcpyHostToDevice, STREAM));
       ConfidenceOut ck;
       if (structural) {
         // OpenDDE's head on the RESIDUES (native OpenDDE v1's pair_output_space "residue": select_pair_output_branch hands
@@ -1236,7 +1243,7 @@ static int foldMain(int argc, char** argv) {
                               if (last || !shortHere) return;
                               size_t f, tt; deviceMemInfo(&f, &tt);
                               if (f < (size_t)t.n * t.n * t.C * 2 + spareKept(tt, 20)) parkToHost(t.pair, trunkPairB);
-                            }, /*needPde=*/false, family == "af3" ? &projected : nullptr);
+                            }, /*needPde=*/false, family == "af3" ? &projected : nullptr, slot);
         // ...and short of room, the head's own pair goes once its sample is scored, or the next sample's call holds it
         // beside the unparked trunk pair and its triangle's b: 7,936 tokens on a 40 GB A100 ran out there, "trib.bbf
         // wants 16.12 GB" with conf.pair's 16.12 still held from the sample before (2026-12-01)
@@ -1246,6 +1253,7 @@ static int foldMain(int argc, char** argv) {
         releaseConcatCopies(); memReport("confidence");
         }
       }
+      if (slot && k + 1 == (int)cn) CK(cudaEventSynchronize(slot->ready));
       confMs += ms(s1, clock());
       auto d = std::make_unique<SampleDone>();
       d->ck = std::move(ck); d->xk = std::move(xk); d->sd = sd; d->sk = sk; d->k = k;
@@ -1254,9 +1262,10 @@ static int foldMain(int argc, char** argv) {
         d->path = out == "/dev/null" ? out : stem + tag + ext;
       }
       SampleDone* dp = d.get(); done.push_back(std::move(d));
-      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact, &contactText, &atoms, regular] {
+      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact, &contactText, &atoms, regular, slot, seq = readback.seq] {
         if (regular) scoregrid::evaluate(atoms.atoms, atoms.chains, dp->xk.data(), dp->ss.clash, dp->ss.disordered);
         else dp->ss = structureScores(dp->xk);
+        if (slot) slot->finish(dp->ck, n, dense, seq);
         dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
         if (!many) return;
         auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
