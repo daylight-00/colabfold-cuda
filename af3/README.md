@@ -180,7 +180,8 @@ than fetched. Folds are byte-identical either way.
 | `--update=multistep`, `--multistep-below=<A>` | an experimental diffusion update |
 | `--chai-second-order` | Chai-1's two denoiser calls a step (chai-lab's own sampler) |
 | `--mem` | the device memory in use at each phase, and the largest scratch buffers |
-| `--stages` | each stage's time, the trunk's and the diffusion's |
+| `--stages` | time each stage and disable graph capture |
+| `--conditioning-per-step` | For native `cf-af3 - --serve=<dir>` with `--family=af3` or `--family=rosettafold3`, compute diffusion conditioning at each step as in `--stages`. Omit `--stages` to allow CUDA graph capture. |
 | `--profile` | the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's `extras/CUPTI/lib64`) |
 
 ### Many folds

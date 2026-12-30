@@ -147,6 +147,7 @@ static int foldMain(int argc, char** argv) {
                             // is a thread of this process that always ends in model.idx or model.failed, and an MMseqs2
                             // queue can outlast any timeout
   double memoryGB = 0;
+  bool perStepConditioning = false;
   std::string serveDir;     // --serve=DIR: stay up, the weights resident, folding each job dropped in DIR
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
   { bool ex = false, fa = false;
@@ -156,6 +157,7 @@ static int foldMain(int argc, char** argv) {
   for (int i = 2; i < argc; ++i) {
     if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact")) {}   // (above)
     else if (!strcmp(argv[i], "--stages")) STAGES = true;
+    else if (!strcmp(argv[i], "--conditioning-per-step")) perStepConditioning = true;
     else if (!strcmp(argv[i], "--fold")) {}    // (accepted: every fold folds - the worker, the gates and the standalone pass it)
     else if (!strcmp(argv[i], "--profile")) profile = true;
     else if (!strcmp(argv[i], "--chai-second-order")) CHAI_SECOND_ORDER = true;     // chai-lab's two calls a step
@@ -188,6 +190,10 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;
     else if (!strcmp(argv[i], "--detach-output")) {}                              // (read below)
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }     // (as af2 and ef2 refuse one)
+  }
+  if (perStepConditioning && (serveDir.empty() || (family != "af3" && family != "rosettafold3"))) {
+    fprintf(stderr, "--conditioning-per-step requires --serve with --family=af3 or --family=rosettafold3\n");
+    return 1;
   }
   if (RF3_BF16_RESIDUALS && (family != "rosettafold3" || !embeddingsOnly || !fast || pairFp32 || !proc().noFp8)) {
     fprintf(stderr, "--rf3-bf16-residuals requires rosettafold3 embeddings, fast, --no-fp8 and a bf16 pair\n"); return 1;
@@ -986,7 +992,10 @@ static int foldMain(int argc, char** argv) {
     }
     std::vector<float> xs = NS ? sample(steps, mySeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
       return (const float*)denoiseStep(df, noisy, tHat, dLevel);
-    }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt) : std::vector<float>();
+    }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) {
+      // Match the per-step conditioning used during --stages while allowing CUDA graph capture.
+      if (!perStepConditioning) precomputeConditioning(df, levels);
+    }, dopt) : std::vector<float>();
     if (dealt) {
       const size_t per = mask.size() * 3;
       mg::Shared& xS = mg::shared("sh.xs", perBatch * per * 4);
