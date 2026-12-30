@@ -1,4 +1,4 @@
-// nvcc -std=c++17 -O2 -arch=sm_89 af3/test_bias_layout.cu -lcublas -lcublasLt -lcuda -lz -o /tmp/test_bias_layout
+// nvcc -std=c++17 -O1 -arch=sm_89 af3/test_bias_layout.cu -lcublas -lcublasLt -ldl -o /tmp/test_bias_layout
 #include "src/trunk.cuh"
 #include <cassert>
 
