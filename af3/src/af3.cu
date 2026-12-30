@@ -902,6 +902,18 @@ static int foldMain(int argc, char** argv) {
     std::string ext = cifPath(out) ? ".cif" : ".pdb";     // --out=*.cif: mmCIF, as AlphaFold 3 writes
     std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ext ? out.substr(0, out.size() - 4) : out;
     bool many = seedList.size() > 1 || samples > 1;
+    const bool regular = family == "af3" || family == "rosettafold3";
+    const bool reuseFiles = regular && many && seedList.size() == 1 && out != "/dev/null" && cifPath(out);
+    std::future<std::string> contactJob;
+    if (regular && many && !contact.empty() && contact.size() <= (1u << 22)) {
+      contactJob = std::async(std::launch::async, [&contact, n = t.n] {
+        std::string text;
+        text.reserve(contact.size() * 7 + 16);
+        matrixjson::append(text, contact, n);
+        return text;
+      });
+    }
+    std::string contactText;
     // every (seed, sample) through the denoiser together, up to ten a batch: a batch's GEMMs cost far
     // less than its rows (five samples' diffusion is 1.6x one's at 68 tokens) - and all of them in one batch where the
     // card has room for their rows (~4.7 KB an atom slot a run, measured; 8 asked): OpenDDE's own 5 seeds x 5 samples
@@ -1136,7 +1148,7 @@ static int foldMain(int argc, char** argv) {
     std::vector<std::future<void>> hostWork;
     bool projected = false;
     const auto& atoms = foldAtoms();
-    const bool gridScores = family == "af3" || family == "rosettafold3";
+    if (contactJob.valid()) contactText = contactJob.get();
     for (int k = 0; k < (int)cn; ++k) {
       const uint64_t sd = runs[c0 + k].first; const int sk = runs[c0 + k].second;
       std::vector<float> xk(xs.begin() + k * atoms3, xs.begin() + (k + 1) * atoms3);
@@ -1242,15 +1254,16 @@ static int foldMain(int argc, char** argv) {
         d->path = out == "/dev/null" ? out : stem + tag + ext;
       }
       SampleDone* dp = d.get(); done.push_back(std::move(d));
-      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact, &atoms, gridScores] {
-        if (gridScores) scoregrid::evaluate(atoms.atoms, atoms.chains, dp->xk.data(), dp->ss.clash, dp->ss.disordered);
+      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact, &contactText, &atoms, regular] {
+        if (regular) scoregrid::evaluate(atoms.atoms, atoms.chains, dp->xk.data(), dp->ss.clash, dp->ss.disordered);
         else dp->ss = structureScores(dp->xk);
         dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
         if (!many) return;
         auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
         if (dp->path != "/dev/null")
           writeConfidences(dp->path, order, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
-                           dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered);
+                           dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
+                           contactText.empty() ? nullptr : &contactText);
       }));
     }
     // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
@@ -1267,7 +1280,7 @@ static int foldMain(int argc, char** argv) {
       if (!std::isfinite(dp->score)) { fprintf(stderr, "sample %d: ranking score %f is not finite\n", dp->k, dp->score); lfExit(1); }
       if (dp->score > bestScore || x.empty()) {
         bestScore = dp->score; best = dp->sk; bestSeed = dp->sd; conf = std::move(dp->ck); x = std::move(dp->xk); bestSS = dp->ss;
-        bestContact = contact;           // (its own trunk's: one a seed)
+        if (!reuseFiles) bestContact = contact;           // (its own trunk's: one a seed)
       }
     }
     }
@@ -1296,7 +1309,8 @@ static int foldMain(int argc, char** argv) {
     std::vector<size_t> order;
     try { order = writeStructure(out, x, conf.plddt.data()); }   // per-atom pLDDT in the B-factor column
     catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
-    if (out != "/dev/null") writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
+    if (reuseFiles) copyConfidenceFiles(stem + "_sample" + std::to_string(best), stem);
+    else if (out != "/dev/null") writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
                                              conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
     if (many) printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, best);
     if (STAGES) {

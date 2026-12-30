@@ -667,7 +667,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
                              const std::vector<float>& plddt, const std::vector<float>& pae,
                              const std::vector<float>& tmTerm, const std::vector<float>& contact,
                              double ptm, double iptm, double ranking, double meanPlddt,
-                             bool hasClash, double fractionDisordered) {
+                             bool hasClash, double fractionDisordered, const std::string* contactText = nullptr) {
   std::string stem = pdbPath.size() > 4 && (pdbPath.substr(pdbPath.size() - 4) == ".pdb" ||
                                             pdbPath.substr(pdbPath.size() - 4) == ".cif")
     ? pdbPath.substr(0, pdbPath.size() - 4) : pdbPath;
@@ -688,7 +688,12 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   j += "],\n \"atom_plddts\": [";
   for (size_t k = 0; k < order.size(); ++k) { if (k) j += ", "; fixed2(plddt[order[k]]); }
   j += "],\n";
-  if (!contact.empty()) { j += " \"contact_probs\": "; matrixjson::append(j, contact, n); j += ",\n"; }
+  if (!contact.empty()) {
+    j += " \"contact_probs\": ";
+    if (contactText) j += *contactText;
+    else matrixjson::append(j, contact, n);
+    j += ",\n";
+  }
   j += " \"pae\": "; matrixjson::append(j, pae, n);
   j += ",\n \"token_chain_ids\": [";
   for (int i = 0; i < n; ++i) { if (i) j += ", "; j += "\"" + chainId(asym[i]) + "\""; }
@@ -696,8 +701,11 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   for (int i = 0; i < n; ++i) { if (i) j += ", "; j += std::to_string(res[i]); }
   j += "]}\n";
   FILE* f = openOut(stem + "_confidences.json", "w");
-  fwrite(j.data(), 1, j.size(), f);
-  fclose(f);
+  const bool wrote = fwrite(j.data(), 1, j.size(), f) == j.size();
+  if (fclose(f) || !wrote) {
+    fprintf(stderr, "Error writing %s_confidences.json\n", stem.c_str());
+    lfExit(1);
+  }
 
   // the chains, by asym id; chain_pair_iptm, chain_ptm and chain_iptm as AlphaFold 3 defines them (cpp/featurise/ptm.h,
   // every port's): tmTerm the INTERFACE term (confidence.cuh's tmChainK), anchored on the tokens with frames
@@ -783,5 +791,26 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
     fprintf(f, "  \"fraction_disordered\": %.2f,\n  \"has_clash\": %.1f,\n  \"mean_plddt\": %.2f\n}\n",
             fractionDisordered, hasClash ? 1.0 : 0.0, meanPlddt);
   }
-  fclose(f);
+  const bool ok = !ferror(f);
+  if (fclose(f) || !ok) {
+    fprintf(stderr, "Error writing %s_summary_confidences.json\n", stem.c_str());
+    lfExit(1);
+  }
+}
+
+// All sample writers have joined before the winning files are copied.
+inline void copyConfidenceFiles(const std::string& sample, const std::string& best) {
+  for (const char* suffix : {"_confidences.json", "_summary_confidences.json"}) {
+    std::ifstream src(sample + suffix, std::ios::binary | std::ios::ate);
+    const auto bytes = src.tellg();
+    src.seekg(0);
+    std::ofstream dst(best + suffix, std::ios::binary);
+    dst << src.rdbuf();
+    const auto copied = dst.tellp();
+    dst.close();
+    if (!src || !dst || bytes <= 0 || copied != bytes) {
+      fprintf(stderr, "Error copying %s%s to %s%s\n", sample.c_str(), suffix, best.c_str(), suffix);
+      lfExit(1);
+    }
+  }
 }
