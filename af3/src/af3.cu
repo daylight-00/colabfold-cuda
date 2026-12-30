@@ -18,6 +18,9 @@
 #include "diffusion.cuh"
 #include "sampler.cuh"
 #include "../../cpp/af3/src/scores.cuh"
+namespace scoregrid {
+void evaluate(const std::vector<ScoreAtom>&, const std::vector<ScoreChain>&, const float*, bool&, double&);
+}
 #include "confidence.cuh"
 #include "structural.cuh"
 #include "../../cpp/featurise/af3_weights.h"   // the weight walk: the bundle read as published, no map
@@ -1132,7 +1135,8 @@ static int foldMain(int argc, char** argv) {
     std::vector<std::unique_ptr<SampleDone>> done;
     std::vector<std::future<void>> hostWork;
     bool projected = false;
-    foldAtoms();                     // (built here, before any thread reads it)
+    const auto& atoms = foldAtoms();
+    const bool gridScores = family == "af3" || family == "rosettafold3";
     for (int k = 0; k < (int)cn; ++k) {
       const uint64_t sd = runs[c0 + k].first; const int sk = runs[c0 + k].second;
       std::vector<float> xk(xs.begin() + k * atoms3, xs.begin() + (k + 1) * atoms3);
@@ -1238,8 +1242,9 @@ static int foldMain(int argc, char** argv) {
         d->path = out == "/dev/null" ? out : stem + tag + ext;
       }
       SampleDone* dp = d.get(); done.push_back(std::move(d));
-      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact] {
-        dp->ss = structureScores(dp->xk);              // AF3's clash and disorder terms, this sample's
+      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact, &atoms, gridScores] {
+        if (gridScores) scoregrid::evaluate(atoms.atoms, atoms.chains, dp->xk.data(), dp->ss.clash, dp->ss.disordered);
+        else dp->ss = structureScores(dp->xk);
         dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
         if (!many) return;
         auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());

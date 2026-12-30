@@ -161,6 +161,7 @@ for port in "${ports[@]}"; do
   # (the object a port links, and the stamp file that says it is the current one: the link waits
   # for that stamp, so a featuriser compiling beside it is never linked half-built or stale)
   extra=(); link=("$sobj"); linkstamp="$sobj.stamp"; linkwant="$fstamp"
+  [ "$port" != af3 ] || { extra=("$here/af3/src/scoregrid.cpp"); link+=("$out.scoregrid.o"); }
   [ "$port" != plm ] || { extra=("$here"/ef2/src/*.cuh); link=(); }
   [ "$port" != sf2 ] || link=()
   [ "$port" != msap ] || { extra=("$here"/ef2/src/*.cuh "$here"/ef2/src/fp8tri.cu); link=(); }
@@ -191,7 +192,10 @@ for port in "${ports[@]}"; do
   case "$port" in msap|bioemu2) others+=("$here/ef2/src/fp8tri.cu") ;; esac
   # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own)
   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu")
-  ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
+  ( if [ "$port" = af3 ]; then
+      g++ -std=c++17 -O2 -ffp-contract=off -pthread -c "$here/af3/src/scoregrid.cpp" -o "$out.scoregrid.o" >> "$log" 2>&1 || exit 1
+    fi
+    cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
       -o "$out.o" >> "$log" 2>&1 \
     && for x in ${others[@]+"${others[@]}"}; do $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" \
          ${defines[@]+"${defines[@]}"} -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 || exit 1; done \
