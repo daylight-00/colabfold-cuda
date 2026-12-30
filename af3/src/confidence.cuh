@@ -612,7 +612,8 @@ inline void finishConfidencePlddt(ConfidenceOut& out, int n, int dense) {
 }
 inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSingle, const float* targetFeat,
                                     const float* pseudoBeta, const float* seqMask, const float* pairMask, int n,
-                                    bool consumeTrunkPair = false, const std::function<void()>& trunkPairRead = {}) {
+                                    bool consumeTrunkPair = false, const std::function<void()>& trunkPairRead = {},
+                                    bool needPde = true, bool* projected = nullptr) {
   // trunkPairRead: called once the trunk's pair has been read for the last time here (copied, or re-embedded), so a
   // caller short of room can move it off the card for the rest of the head (af3.cu parks it in host memory)
   const std::string P = "confidence";
@@ -649,7 +650,10 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     targetFeat = tf;
   }
   float* lr = scratch<float>("conf.lr", 2 * (size_t)n * C); float *left = lr, *right = lr + (size_t)n * C;
-  {
+  // Only the same batch's private scratch can retain these two projections across samples.
+  const bool hold = projected && !M.flag("trunk.dialect.confidenceGlobalNorm") &&
+                    !sharedFamily("conf.lr", 2 * (size_t)n * C * sizeof(float));
+  if (!hold || !*projected) {
     std::string w2 = concatColumns(P + ".lrTargetFeat~stack", 1, {{P + ".leftTargetFeatProject", F * C, false},
                                                                   {P + ".rightTargetFeatProject", F * C, false}});
     const float one = 1.f, zero = 0.f;
@@ -658,6 +662,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
        (long long)n * C, 2, F32_TF32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F,
        F32_TF32 ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT));
   }
+  if (projected) *projected = hold;
   // (rf3: its two dropped s_inputs columns at their normalised value -mean/std, through their own rows - the same on every
   // token; gn.stat still holds target_feat's statistics)
   if (M.flag("trunk.dialect.confidenceGlobalNorm") && hasW(P + ".leftTargetFeatProjectAbsent")) {
@@ -730,7 +735,9 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   // whole matrix's - [pairs, 64] f32 is TWICE a 128-channel f32 pair (25.6 GB at 10,000 tokens)
   float* logits = scratch<float>("conf.logits", (chunked ? rowsPer : pairs) * NB);
   ConfidenceOut out;
-  float* pde = scratch<float>("conf.pde", pairs); float* pae = scratch<float>("conf.pae", pairs);
+  // Only callers such as oracle comparisons and the sharded gather read PDE.
+  float* pde = needPde ? scratch<float>("conf.pde", pairs) : nullptr;
+  float* pae = scratch<float>("conf.pae", pairs);
   bool preSym = M.flag("trunk.dialect.preSymmetrisedPde");
   // a head LayerNorm the bundle does not carry is no LayerNorm (boltz2 reads z and s directly)
   auto headNorm = [&](const float* x, float* buf, size_t rows, int Cx, const std::string& name) -> const float* {
@@ -750,7 +757,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   };
   if (hasW(P + ".interHalfDistanceLogits") && !preSym) { fprintf(stderr, "split PDE heads need the pre-symmetrised PDE\n"); lfExit(1); }
   // a head's logits, LN(x) W (with boltz2's inter-chain half), a chunk of rows at a time when chunked
-  float* sym = preSym && chunked ? scratch<float>("conf.sym", rowsPer * C) : nullptr;
+  float* sym = needPde && preSym && chunked ? scratch<float>("conf.sym", rowsPer * C) : nullptr;
   // chunked: a chunk's logits (with boltz2's inter-chain half) and their expectation, pair by pair
   auto chunkLogits = [&](const float* xn, size_t r0, size_t cnt, const std::string& w, const std::string& inter) {
     linear<float, float>(xn, logits, cnt, C, NB, P + "." + w);
@@ -771,15 +778,15 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     // the PDE: AF3 symmetrises AFTER the projection (expectation of l_ij + l_ji), protenix2 and boltz2 before it
     // (LN(z + z^T) W). Chunked, AF3's form is taken through linearity, W LN(z_ij) + W LN(z_ji) = W (LN(z_ij) +
     // LN(z_ji)): one projection of the summed norms, its own chunk - the same logits up to rounding
-    float* sym2 = !preSym ? scratch<float>("conf.symT", rowsPer * C) : nullptr;
-    float* ln2 = !preSym ? scratch<float>("conf.ln2", rowsPer * C) : nullptr;
+    float* sym2 = needPde && !preSym ? scratch<float>("conf.symT", rowsPer * C) : nullptr;
+    float* ln2 = needPde && !preSym ? scratch<float>("conf.ln2", rowsPer * C) : nullptr;
     float* own = p16 ? scratch<float>("conf.own", rowsPer * C) : nullptr;
     auto ownRows = [&](size_t r0, size_t cnt) -> const float* {     // a chunk of the pair's rows, as f32
       if (!p16) return pair + r0 * C;
       ownRowsK<__nv_bfloat16><<<blocks(cnt * C), 256, 0, STREAM>>>(pair, own, r0, cnt, C);
       return own;
     };
-    for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
+    if (needPde) for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
       size_t cnt = std::min(rowsPer, pairs - r0);
       const float* x = preSym ? nullptr : ownRows(r0, cnt);
       if (preSym) {
@@ -806,15 +813,17 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       if (tmOthers) tmChainK<<<blocks(cnt), 256, 0, STREAM>>>(logits, tmOthers + r0, cnt, r0, n, NB, co.chainOf, co.nc, co.tables);
     }
   } else {
-    const float* src = pair;
-    if (preSym) {
-      // symmetrised BEFORE the projection: LN(z + z^T) W (protenix2, boltz2); AF3 adds the transpose after
-      float* whole = scratch<float>("conf.sym", pairs * C);
-      symmetriseK<<<blocks(pairs * C), 256, 0, STREAM>>>(pair, whole, n, C);
-      src = whole;
+    if (needPde) {
+      const float* src = pair;
+      if (preSym) {
+        // symmetrised BEFORE the projection: LN(z + z^T) W (protenix2, boltz2); AF3 adds the transpose after
+        float* whole = scratch<float>("conf.sym", pairs * C);
+        symmetriseK<<<blocks(pairs * C), 256, 0, STREAM>>>(pair, whole, n, C);
+        src = whole;
+      }
+      project(headNorm(src, ln, pairs, C, "logitsLn"), "leftHalfDistanceLogits", "interHalfDistanceLogits");
+      expectationK<<<blocks(pairs), 256, 0, STREAM>>>(logits, pde, pairMask, pairs, NB, dCentres, preSym ? 0 : n, 1.f);
     }
-    project(headNorm(src, ln, pairs, C, "logitsLn"), "leftHalfDistanceLogits", "interHalfDistanceLogits");
-    expectationK<<<blocks(pairs), 256, 0, STREAM>>>(logits, pde, pairMask, pairs, NB, dCentres, preSym ? 0 : n, 1.f);
     project(headNorm(pair, ln, pairs, C, "paeLogitsLn"), "paeLogits", "paeInterLogits");
     expectationK<<<blocks(pairs), 256, 0, STREAM>>>(logits, pae, pairMask, pairs, NB, dCentres, 0, 1.f, tmTerm, dPerBin);
     tmChainK<<<blocks(pairs), 256, 0, STREAM>>>(logits, tmChain, pairs, 0, n, NB, ct.chainOf, ct.nc, ct.tables);
@@ -825,11 +834,11 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   confidencePlddt(out, single, n, Cs, headNorm);
   std::vector<float> tmHost(pairs), chainHost(pairs);
   out.pae.resize(pairs);
-  out.pde.resize(pairs);
+  if (needPde) out.pde.resize(pairs);
   CK(cudaMemcpyAsync(tmHost.data(), tmTerm, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
   CK(cudaMemcpyAsync(chainHost.data(), tmChain, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
   CK(cudaMemcpyAsync(out.pae.data(), pae, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
-  CK(cudaMemcpyAsync(out.pde.data(), pde, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  if (needPde) CK(cudaMemcpyAsync(out.pde.data(), pde, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
   CK(cudaStreamSynchronize(STREAM));
   finishConfidencePlddt(out, n, dense);
   confidenceTm(out, tmHost, std::move(chainHost), seqMask, n);
