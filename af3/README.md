@@ -189,6 +189,8 @@ On a single Ada GPU, `--conditioning-per-step --fast --no-fp8` also enables trun
 
 ### Many folds
 
+The [H100 research profile](h100/README.md) builds separate AF3 and RF3 resident servers with pinned source revisions and full confidence output.
+
 - `--batch=<file>` folds every line of `<file>` (`<out.pdb> <input flags>`, quoted as a shell would; the command's
   own input and fold flags apply to every line) in one process. The weights load once, every fold after the first is
   warm, and each line is featurised while the ones before it fold - three folds in 2.4 s where three commands take

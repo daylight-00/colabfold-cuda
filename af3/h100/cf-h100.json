@@ -1,0 +1,22 @@
+{
+  "af3": {
+    "commit": "23bb122101eb5528ea69db6a500ee4ec67e7a567",
+    "binary": "cf-h100-af3",
+    "weights_option": "--weights",
+    "flags": ["--no-fp8"],
+    "steps": 100,
+    "recycles": 10,
+    "samples": 8,
+    "sampler": ["--update=euler", "--schedule=karras"]
+  },
+  "rosettafold3": {
+    "commit": "d941dac8b54aea3df0b05b3a37ffa46fe5b15d77",
+    "binary": "cf-h100-rf3",
+    "weights_option": "--bundle",
+    "flags": ["--fast", "--no-fp8", "--conditioning-per-step", "--parallel-transition"],
+    "steps": 50,
+    "recycles": 9,
+    "samples": 8,
+    "sampler": []
+  }
+}
