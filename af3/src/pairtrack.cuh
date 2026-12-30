@@ -1486,27 +1486,40 @@ __global__ void gatherTransposedK(const void* normV, void* actV, int n, int C, s
   int c = (int)(t % chunks); size_t rest = t / chunks; size_t j = rest % n; size_t r = r0 + rest / n;
   reinterpret_cast<uint4*>(actV)[t] = reinterpret_cast<const uint4*>(normV)[(j * n + r) * chunks + c];
 }
-// bias[h][i][stride] (j padded to a multiple of 8, zeros past n), scaled by `scale`
-template <class TB>
-__global__ void biasLayoutK(const float* raw, TB* bias, int n, int stride, int heads, bool swap,
-                            float scale) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  size_t total = (size_t)heads * n * stride;
-  if (t >= total) return;
-  int j = (int)(t % stride); size_t rest = t / stride; int i = (int)(rest % n); int h = (int)(rest / n);
-  float v = j < n ? scale * raw[(swap ? ((size_t)j * n + i) : ((size_t)i * n + j)) * heads + h] : 0.f;
-  bias[t] = fromF<TB>(v);
+// bias[h][i][stride], with zero padding past n.
+template <bool HeadMajor, class TB>
+__global__ void biasLayoutK(const float* raw, TB* bias, int n, int stride, int heads, bool swap, float scale) {
+  __shared__ float tile[32][33];  // Pad the transposed read to avoid bank conflicts.
+  int x = threadIdx.x, y = threadIdx.y;
+  int rows = HeadMajor || swap ? 32 : 16;
+  int i = blockIdx.y * rows, j = (HeadMajor ? blockIdx.x : blockIdx.z) * 32;
+  int h = HeadMajor ? blockIdx.z : blockIdx.x;
+  if (swap) {
+#pragma unroll
+    for (int k = y; k < 32; k += 8) {
+      size_t p = (size_t)(j + k) * n + i + x;
+      if (j + k < n && i + x < n)
+        tile[k][x] = raw[HeadMajor ? (size_t)h * n * n + p : p * heads + h];
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int k = y; k < rows; k += 8) {
+    if (i + k >= n || j + x >= stride) continue;
+    size_t p = (size_t)(i + k) * n + j + x;
+    float v = 0.f;
+    if (j + x < n)
+      v = scale * (swap ? tile[x][k] : raw[HeadMajor ? (size_t)h * n * n + p : p * heads + h]);
+    bias[((size_t)h * n + i + k) * stride + j + x] = fromF<TB>(v);
+  }
 }
-// the same from head-major raw logits [hp][pairs] (hp >= heads, the padded projection's width)
-template <class TB>
-__global__ void biasLayoutHeadMajorK(const float* raw, TB* bias, int n, int stride, int heads, bool swap,
-                                     float scale) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  size_t total = (size_t)heads * n * stride, pairs = (size_t)n * n;
-  if (t >= total) return;
-  int j = (int)(t % stride); size_t rest = t / stride; int i = (int)(rest % n); int h = (int)(rest / n);
-  float v = j < n ? scale * raw[(size_t)h * pairs + (swap ? ((size_t)j * n + i) : ((size_t)i * n + j))] : 0.f;
-  bias[t] = fromF<TB>(v);
+template <bool HeadMajor, class TB>
+inline void layoutBias(const float* raw, TB* bias, int n, int stride, int heads, bool swap, float scale) {
+  int rows = HeadMajor || swap ? 32 : 16;
+  dim3 grid((stride + 31) / 32, (n + rows - 1) / rows, heads);
+  // Schedule adjacent heads together when they share input cache lines.
+  if (!HeadMajor) std::swap(grid.x, grid.z);
+  biasLayoutK<HeadMajor><<<grid, dim3(32, 8), 0, STREAM>>>(raw, bias, n, stride, heads, swap, scale);
 }
 // the same from a chunk of pairs [r0, r0 + cnt) of raw (head-major over the chunk: [heads'][cnt]) - the
 // padding columns are the caller's to zero
@@ -1943,11 +1956,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   constexpr bool fast = std::is_same_v<T, half>;
   T* bias = scratch<T>("grid.bias", (size_t)heads * n * stride);
   if (headMajor)
-    biasLayoutHeadMajorK<T><<<blocks((size_t)heads * n * stride), 256, 0, STREAM>>>(
-      raw, bias, n, stride, heads, tr && swapBias, fast ? LOG2E : 1.f);
+    layoutBias<true>(raw, bias, n, stride, heads, tr && swapBias, fast ? LOG2E : 1.f);
   else
-    biasLayoutK<T><<<blocks((size_t)heads * n * stride), 256, 0, STREAM>>>(
-      raw, bias, n, stride, heads, tr && swapBias, fast ? LOG2E : 1.f);
+    layoutBias<false>(raw, bias, n, stride, heads, tr && swapBias, fast ? LOG2E : 1.f);
   std::string qkvg = qkvgWeight(pre, C, Wd, true);
   const float* gateBias = hasW(pre + ".gatingQueryBias") ? W(pre + ".gatingQueryBias") : nullptr;
   const float* outBias = hasW(pre + ".outputProjectionBias") ? W(pre + ".outputProjectionBias") : nullptr;
