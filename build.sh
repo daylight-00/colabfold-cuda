@@ -478,8 +478,8 @@ for port in "${ports[@]}"; do
   stamp="$arch $archflags ${port_ptxsplit[*]+${port_ptxsplit[*]}} ${port_stub_flag[*]+${port_stub_flag[*]}} ${compress_flag[*]+${compress_flag[*]}} $cfw_mode $objstamp_key $linker_mode $rpath_dir ${cupti[*]+${cupti[*]}} $define_key $nvcc_env_key nvcc=$nvcc_id src=$src_hash"
   [ -z "$incremental" ] || stamp="incremental $stamp"
 
-  # Ordinary non-incremental builds skip immediately if the full top-level stamp matches.
-  if [ -z "$incremental" ] && [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then
+  # The stamp includes the nvcc options file name but not its contents.
+  if [ -z "$incremental" ] && [ -z "$nvcc_options_file" ] && [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then
     ready+=("./cf-$port")
     continue
   fi

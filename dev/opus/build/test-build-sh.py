@@ -529,7 +529,14 @@ def main():
         orphan_h.unlink()
         _, ev = run_build(root, env, log_file, *base_flags, "af3")
         require(summarize(ev).get("nvcc_compile") == 4, "14c. deleted .h did not invalidate ordinary stamp")
-        print("[PASS 14] Ordinary build after incremental + .h addition/deletion stamp invalidation")
+        # Same options path and environment, different compile-time definition.
+        options = tmp / "flags.opt"
+        opt_env = dict(env, NVCC_PREPEND_FLAGS=f"-optf {options}")
+        for value in (1, 2):
+            write_text(options, f"-DTEST_OPTION={value}\n")
+            _, ev = run_build(root, opt_env, log_file, *base_flags, "af3")
+            require(summarize(ev).get("nvcc_compile") == 4, "14d. ordinary build reused stale nvcc options")
+        print("[PASS 14] Ordinary build after incremental + header and options file changes")
 
         # 15. Multi-arch --archs="80 90" portable build compiles & links cleanly
         _, ev = run_build(root, env, log_file, *base_flags, "--archs=80 90", "af3")
