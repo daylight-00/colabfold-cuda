@@ -35,6 +35,7 @@ cat > "$SB1/bin/g++" <<'EOF'
 bindir="$(dirname "$0")"
 for arg in "$@"; do
   case "$arg" in
+    */standalone.o.standalone_part2.o) echo "linked a stale part" >&2; exit 1 ;;
     */standalone_tools.cpp)
       echo compile >> "$bindir/host.calls"
       [ ! -f "$bindir/host.fail" ] || exit 1 ;;
@@ -114,9 +115,14 @@ echo '// one part' > "$host/standalone_part1.cpp"
 touch "$SB1/bin/part.fail"
 if host_build; then echo "FAIL: ignored a failed part" >&2; exit 1; fi
 rm "$SB1/bin/part.fail"
+# A previous build can leave an object for a part that no longer exists.
+stale="$host/standalone.o.standalone_part2.o"
+echo old > "$stale"
 : > "$trace"
 host_build
 [ "$(sort "$trace")" = $'compile\nlink\npart' ] || { echo "FAIL: parts of the shared object" >&2; exit 1; }
+[ "$(cat "$stale")" = old ] || { echo "FAIL: removed an unrelated object" >&2; exit 1; }
+rm "$stale"
 if compgen -G "$host/standalone.o.*.o" > /dev/null; then echo "FAIL: left the parts' objects" >&2; exit 1; fi
 
 # 2. Failure compiling assign-probe.cpp must fail `build.sh featurise` rather than being swallowed.

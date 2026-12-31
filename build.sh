@@ -353,15 +353,17 @@ build_featurise_tool() {
 build_standalone() {
   local cc=(g++ -std=c++17 -O2 -ffp-contract=off -pthread ${defines[@]+"${defines[@]}"}) x part_pids=() ok=0
   if [ ${#feat_parts[@]} = 0 ]; then run_build_job 4608 "${cc[@]}" -c "$standalone_src" -o "$sobj.building"; return; fi
+  # Only join objects from this build, even after an interrupted build with different parts.
+  local parts="$job_dir/parts"
+  mkdir "$parts" || return 1
   for x in "$standalone_src" "${feat_parts[@]}"; do
     [ "$x" != "$standalone_src" ] || cc+=(-DLF_FEAT_PART=0)
-    start_build_job 3072 "${cc[@]}" -c "$x" -o "$sobj.$(basename "$x" .cpp).o" || { ok=1; break; }
+    start_build_job 3072 "${cc[@]}" -c "$x" -o "$parts/$(basename "$x" .cpp).o" || { ok=1; break; }
     [ "$x" != "$standalone_src" ] || unset 'cc[-1]'
     part_pids+=("$build_pid")
   done
   for x in ${part_pids[@]+"${part_pids[@]}"}; do wait "$x" || ok=1; done
-  [ $ok = 0 ] && run_build_job 1024 g++ -r -nostdlib "$sobj".*.o -o "$sobj.building" || ok=1
-  rm -f "$sobj".*.o
+  [ $ok = 0 ] && run_build_job 1024 g++ -r -nostdlib "$parts"/*.o -o "$sobj.building" || ok=1
   return $ok
 }
 link_tool=""
