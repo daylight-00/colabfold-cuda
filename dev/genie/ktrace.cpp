@@ -36,6 +36,10 @@ std::map<std::string, Agg> g_agg;
 std::map<std::string, int> g_nameIdx;
 std::vector<std::string> g_names;
 std::vector<Raw> g_raw;
+// Keep the default raw record size unchanged for long traces.
+struct Grid { int x, y, z; };
+std::vector<Grid> g_grids;
+bool g_wantGrid = false;
 std::vector<std::pair<unsigned long long, unsigned long long>> g_spans;
 std::mutex g_mu;
 unsigned long long g_first = 0, g_last = 0, g_busy = 0;
@@ -114,6 +118,7 @@ void bufDone(CUcontext ctx, uint32_t streamId, uint8_t* buf, size_t, size_t vali
           idx = it->second;
         }
         g_raw.push_back(Raw{ks, ke, (unsigned)k->streamId, idx});
+        if (g_wantGrid) g_grids.push_back(Grid{k->gridX, k->gridY, k->gridZ});
       }
     }
     if (st != CUPTI_ERROR_MAX_LIMIT_REACHED) {
@@ -194,9 +199,17 @@ void dump() {
   if (const char* rp = getenv("KT_RAW")) {
     FILE* g = fopen(rp, "w");
     if (g) {
-      fprintf(g, "start_ns,end_ns,stream,kernel\n");
-      for (const auto& r : g_raw)
-        fprintf(g, "%llu,%llu,%u,\"%s\"\n", r.s, r.e, r.stream, g_names[(size_t)r.name].c_str());
+      fprintf(g, "start_ns,end_ns,stream,kernel%s\n", g_wantGrid ? ",gridX,gridY,gridZ" : "");
+      for (size_t i = 0; i < g_raw.size(); ++i) {
+        const auto& r = g_raw[i];
+        const char* name = g_names[(size_t)r.name].c_str();
+        if (g_wantGrid) {
+          const auto& grid = g_grids[i];
+          fprintf(g, "%llu,%llu,%u,\"%s\",%d,%d,%d\n", r.s, r.e, r.stream, name, grid.x, grid.y, grid.z);
+        } else {
+          fprintf(g, "%llu,%llu,%u,\"%s\"\n", r.s, r.e, r.stream, name);
+        }
+      }
       fclose(g);
     } else {
       fprintf(stderr, "[ktrace] failed to open KT_RAW=%s for writing\n", rp);
@@ -207,6 +220,8 @@ void dump() {
 struct Init {
   Init() {
     g_wantRaw = getenv("KT_RAW") != nullptr;
+    const char* grid = getenv("KT_RAW_GRID");
+    g_wantGrid = grid && grid[0] == '1' && grid[1] == '\0';
     g_regErr = cuptiActivityRegisterCallbacks(bufReq, bufDone);
     logCuptiErr("cuptiActivityRegisterCallbacks", g_regErr);
     if (g_regErr == CUPTI_SUCCESS) {

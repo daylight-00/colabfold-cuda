@@ -20,6 +20,7 @@ KT_OUT=k.csv KT_RAW=k.raw.csv LD_PRELOAD=./libktrace.so \
 |---|---|
 | `KT_OUT` | per-kernel aggregate CSV |
 | `KT_RAW` | one row per timed launch: `start_ns,end_ns,stream,kernel` |
+| `KT_RAW_GRID` | Set to `1` to append `gridX,gridY,gridZ` to `KT_RAW` for each timed launch. This distinguishes launches of the same kernel with different grid shapes. The default four columns and `KT_OUT` are unchanged. |
 | `KT_SMS` | SM count for the `waves` column (default 132) |
 
 Kernel names are mangled; pipe through `c++filt`. The **full template
