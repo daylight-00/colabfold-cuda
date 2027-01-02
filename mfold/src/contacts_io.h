@@ -102,6 +102,21 @@ inline std::vector<std::pair<int, int>> rankContactPairs(const std::vector<float
   if (nRes > std::numeric_limits<std::size_t>::max() / nRes || score.size() < nRes * nRes) return pairs;
   const std::size_t span = (std::size_t)(L - minSep);
   const std::size_t total = span * (span + 1) / 2;
+  // For a full ranking, use the return vector as temporary (key, row-major pair).
+  // Both indices fit in 15 bits at the program's 2,000-residue limit.
+  if (L <= 32768 && (top <= 0 || (std::size_t)top >= total)) {
+    pairs.reserve(total);
+    for (int i = 0; i < L - minSep; ++i) {
+      const float* row = score.data() + (std::size_t)i * nRes;
+      for (int j = i + minSep; j < L; ++j) {
+        const auto key = contacts_detail::contactScoreSortKey(row[j]);
+        pairs.emplace_back((int)((std::int64_t)key - 2147483648LL), (i << 15) | j);
+      }
+    }
+    std::sort(pairs.begin(), pairs.end());
+    for (auto& p : pairs) p = {p.second >> 15, p.second & 32767};
+    return pairs;
+  }
   std::vector<contacts_detail::RankedEntry> entries;
   entries.reserve(total);
   for (int i = 0; i < L - minSep; ++i) {
