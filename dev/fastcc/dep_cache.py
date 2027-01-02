@@ -149,7 +149,7 @@ def _collect_watch_dirs(file_paths, argv, env):
                 real_roots.append((r, os.path.realpath(r)))
             except OSError:
                 pass
-    if len(real_roots) > 1:
+    if real_roots:
         sub_dirs = set()
         for p in file_paths:
             try:
@@ -162,15 +162,21 @@ def _collect_watch_dirs(file_paths, argv, env):
                     rel_dir = os.path.dirname(rp[len(prefix):])
                     if rel_dir:
                         sub_dirs.add(rel_dir)
+        # A quoted "sub/a.h" searches the including file's directory first,
+        # even with a single -I or CPATH root. Freeze the parent list before
+        # adding descendants. A missing component is covered by its parent's
+        # listing, so avoid caching every nonexistent combination.
+        parents = tuple(ordered)
         for sd in sorted(sub_dirs):
-            for r, _ in real_roots:
-                cand = os.path.join(r, sd)
-                add_dir(cand)
-                # Also ensure every intermediate parent up to r is watched if cand doesn't exist yet.
-                cur = os.path.dirname(cand)
-                while cur and cur != r and cur != os.path.dirname(cur):
-                    add_dir(cur)
-                    cur = os.path.dirname(cur)
+            parts = sd.split(os.sep)
+            for parent in parents:
+                cur = parent
+                for part in parts:
+                    cur = os.path.join(cur, part)
+                    if cur not in seen:
+                        if not os.path.lexists(cur):
+                            break
+                        add_dir(cur)
 
     return ordered
 
