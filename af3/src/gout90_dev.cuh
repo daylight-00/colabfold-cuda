@@ -143,6 +143,7 @@ struct ParamsT {
   float e8hg = 0.5f, e8io = 1.f; // (AF3_GOUT_E8: 0.5/(4*swg) for gate tanh, 1/(2*swo) for Wout residual)
   int bfStats = 0;           // (#433, ChatGPT: goutTrans3K's LayerNorm row moments as packed bf16x2 chains - 8-bit level 2; AF3_GT3_BFSTATS=0 off)
   int x8 = 0;                // (#438B: gathered input is e4m3 [rows][n][128], 8 KiB SW128 TMA, 16B private LDSM order)
+  unsigned* pvOvf = nullptr; // canonical &fl90::LF_FL_PVOVF for non-RDC split TUs
 };
 struct ParamsTE : ParamsT {
   CUtensorMap mxEdge, mpEdge;
@@ -157,7 +158,6 @@ struct ParamsTTin8 : ParamsT {
   float* lnhOut = nullptr;
   long long lnhStride = 0;
   int lnhHalf = 0, Lp = 0;
-  unsigned* pvOvf = nullptr;
 };
 struct ParamsTTin8E : ParamsTTin8 {
   CUtensorMap mxEdge, mpEdge, maEdge, mbEdge;

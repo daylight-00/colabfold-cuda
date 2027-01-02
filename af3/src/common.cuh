@@ -3366,16 +3366,7 @@ inline bool lnTrim16On(int n) {
   static const bool on = !(getenv("AF3_LNTRIM16") && !atoi(getenv("AF3_LNTRIM16")));
   return on && AF3_LNTRIM16_T > 0 && n >= rnd16Min() && !fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 }
-template <bool ON>
-__device__ __forceinline__ uint32_t lnTr16(uint32_t w) {
-  if constexpr (!ON || AF3_LNTRIM16_T <= 0) return w;
-  else { constexpr uint32_t m = (0xffffu << AF3_LNTRIM16_T) & 0xffffu; return w & (m | (m << 16)); }
-}
-template <bool ON>
-__device__ __forceinline__ float lnS(float v) {
-  if constexpr (!ON || AF3_LNTRIM16_T <= 0) return v;
-  else { constexpr float LNS = 1.f + (float)((1u << AF3_LNTRIM16_T) - 1u) * (1.f / 2048.f) * (1.f / 1.442695f); return v * LNS; }
-}
+// lnTr16 / lnS moved to kern_dev.cuh (shared with gout90_16_tu.cu)
 // (#1163) 8a2 QKV8 analytic scaled truncation on E4M3 Q/K/V at toutGin90K / goutgGin90K (1-op mask + hoisted prescale):
 // mode 1: Q=E4M1 (1.14x & 0xfc), K=E4M2 (1.045x & 0xfe), V=E4M0 (1.33x & 0xf8);
 // mode 2: Q=E4M1, K=E4M2, V=E4M1 (1.14x & 0xfc); mode 3: Q=E4M1, K=E4M1, V=E4M1;

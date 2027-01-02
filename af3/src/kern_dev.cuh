@@ -97,6 +97,17 @@ __device__ __forceinline__ uint32_t pTrim16FxC(uint8_t bits) {
 // (#1175 part 2) the same on the LN rows of toutGin90K / goutgGin90K, under their existing KVRND instances (AF3_KVRND16=0 turns it off
 // with the Q / K / V rounding). Compile time; 0 = those rows untouched.
 template <bool ON>
+__device__ __forceinline__ uint32_t lnTr16(uint32_t w) {
+  if constexpr (!ON || AF3_LNTRIM16_T <= 0) return w;
+  else { constexpr uint32_t m = (0xffffu << AF3_LNTRIM16_T) & 0xffffu; return w & (m | (m << 16)); }
+}
+template <bool ON>
+__device__ __forceinline__ float lnS(float v) {
+  if constexpr (!ON || AF3_LNTRIM16_T <= 0) return v;
+  else { constexpr float LNS = 1.f + (float)((1u << AF3_LNTRIM16_T) - 1u) * (1.f / 2048.f) * (1.f / 1.442695f); return v * LNS; }
+}
+
+template <bool ON>
 __device__ __forceinline__ float lnR(float v) {
   if constexpr (!ON || AF3_LNTRIM16_T <= 0 || AF3_LNTRIM16_FXE > 0) return v;
   else { constexpr float LNS = 1.f + (float)((1u << AF3_LNTRIM16_T) - 1u) * (1.f / 2048.f) * (1.f / 1.442695f); return v * LNS; }

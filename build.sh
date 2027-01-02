@@ -418,7 +418,7 @@ for port in "${ports[@]}"; do
     heavy=(); rest=()
     for x in "${others[@]}"; do
       case "$(basename "$x")" in
-        flash90*|tok90*|tout90*|gout90*|goutggin90*|denoisegemm90*|atom90*|upswiglu90*|tin90*|opm*)
+        flash90*|tok90*|tout90*|rowcol8_90*|gout90*|goutggin90*|denoisegemm90*|atom90*|upswiglu90*|tin90*|opm*)
           heavy+=("$x") ;;
         *) rest+=("$x") ;;
       esac

@@ -18,6 +18,8 @@
 #define LF_TRIINGEMM_TU_SPLIT 1
 #define LF_FUSEDTRANSITION_TU_SPLIT 1
 #define LF_TOUT90_TU_SPLIT 1          // tout90's kernels are tout90_tu.cu's
+#define LF_ROWCOL8_TU_SPLIT 1         // rowcol8_90's kernels are rowcol8_90_tu.cu's
+#define LF_GOUT90_TU_SPLIT 1          // gout90's goutTrans* kernels are gout90_{8,16}_tu.cu's
 #endif
 // (The Hopper atom-block kernels are a unit of their own, atom90_tu.cu: atom90_host.cuh then keeps atom90_kernels.cuh out of
 //  this one. -DAF3_ONE_UNIT: the kernels here again, and atom90_tu.cu compiles to nothing - the one-unit reference build.)
