@@ -9,7 +9,7 @@
 set -euo pipefail
 
 EF2_BRANCH="warp-hopper-ef2"
-EF2_SHA="9345d347caf6ae5118fe4d794740fe17d204e4c1"
+EF2_SHA="dcdae572897367f4539b034ba304a025f503b8cd"
 EF2_BASE_SHA="ca4879a2e" # origin/faster Batch 87
 EF2_CPP_SHA="074f4c810c4958f233a346f86eabb1c9a6900b47"
 EF2_UPSTREAM_URL="https://github.com/sokrypton/colabfold-cuda.git"
