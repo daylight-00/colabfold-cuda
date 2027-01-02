@@ -426,6 +426,7 @@ for port in "${ports[@]}"; do
     others=(${heavy[@]+"${heavy[@]}"} ${rest[@]+"${rest[@]}"})
   fi
   case "$port" in msap|bioemu2) others+=("$here/ef2/src/fp8tri.cu") ;; esac
+  case "$port" in af2|ef2|rfd4p) others+=("$here/af3/src/common_defaults.cu") ;; esac
   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu")
 
   # Compute bounded concurrency & matched ptxas --split-compile budget (deterministic from static hardware + TU count).
