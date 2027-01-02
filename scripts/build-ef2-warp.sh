@@ -9,13 +9,13 @@
 set -euo pipefail
 
 EF2_BRANCH="warp-hopper-ef2"
-EF2_SHA="564923129a7dfba7a25184117ffa111304f2a5d3"
+EF2_SHA="29f8943d7f15f4c6a26ae9c8cc4923a9b9d1cc52"
 EF2_BASE_SHA="ca4879a2e" # origin/faster Batch 87
 EF2_CPP_SHA="074f4c810c4958f233a346f86eabb1c9a6900b47"
 EF2_UPSTREAM_URL="https://github.com/sokrypton/colabfold-cuda.git"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-REPO_COMMON="$(cd "$(git -C "${REPO_ROOT}" rev-parse --git-common-dir)" && pwd)"
+REPO_COMMON="$(git -C "${REPO_ROOT}" rev-parse --path-format=absolute --git-common-dir)"
 BUILD_DIR="${1:-/tmp/warp-ef2-build}"
 JOBS="${2:-16}"
 
@@ -40,7 +40,7 @@ if [ -e "${BUILD_DIR}" ]; then
     echo "[build-ef2-warp] ERROR: ${BUILD_DIR} exists and is not a linked git worktree" >&2
     exit 1
   fi
-  BUILD_COMMON="$(cd "$(git -C "${BUILD_DIR}" rev-parse --git-common-dir)" && pwd)"
+  BUILD_COMMON="$(git -C "${BUILD_DIR}" rev-parse --path-format=absolute --git-common-dir)"
   if [ "${BUILD_COMMON}" != "${REPO_COMMON}" ]; then
     echo "[build-ef2-warp] ERROR: ${BUILD_DIR} belongs to a different repo (${BUILD_COMMON})" >&2
     exit 1
