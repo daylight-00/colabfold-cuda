@@ -260,6 +260,11 @@ inline size_t stPlHeadStride(int n, size_t pairs, bool plh) {
   if (plh && (n & 7) != 0 && n >= 64 && pairs == (size_t)n * n && stPitch8On()) return (size_t)n * (size_t)((n + 7) & ~7);
   return plh ? (pairs + 7) & ~size_t(7) : (pairs + 3) & ~size_t(3);
 }
+#ifdef AF3_ONE_UNIT
+#define AF3_COMMON_DEFAULTS_INLINE 1
+#include "common_defaults.cu"
+#undef AF3_COMMON_DEFAULTS_INLINE
+#endif
 namespace fl90 {
 inline LF_TLS bool PV_HACC_OFF = false;
 // (claude, 2026-12-20) THE CONFIDENCE HEAD'S LAST PAIRFORMER BLOCK TAKES MORE HEADROOM (confidence.cuh sets this around it;
@@ -322,15 +327,50 @@ inline unsigned* pvOvfPtr();
 //  interleaved rows on the measured cases; trunk 8-bit R10, GH200: 1,001 -.5, 1,131 -.8, 1,259 -.9, 1,387 -1.2 pct. Sparse passes keep
 //  the old rule: with the packed plane the --spatt bytes change at 961..1,024 (equal at 1,131 / 1,387), not understood yet.
 //  AF3_Q_PACKED_PAD=0: multiples of 8 only, as before.)
+#ifndef AF3_ONE_UNIT
+namespace fl90_pol {
+int q8LongMax(bool approx2, bool padPass, bool spatt, bool toma);
+int qPackedMin(bool approx2, bool spatt, bool toma);
+int flTail8(int n, bool approx2, bool padPass, bool spatt, bool toma);
+bool qPackedOn(int n, bool approx2, bool padPass, bool spatt, bool toma);
+bool headPairOn(int n);
+int blk32kEnv();
+int flFastMax(bool k8, bool approx1);
+int fl195Max8(bool approx1);
+bool p6_16On(bool approx2);
+bool tail48On(bool approx2);
+int tail48Min(int q, bool densePass);
+bool tail48Q16(bool densePass);
+bool tail48Long(bool densePass);
+int flTail16(int n, bool approx2, bool densePass, bool pvOff, bool pvHold);
+bool p6Tail64On(bool densePass);
+bool p6Pad16On(bool densePass);
+bool blk32kP6Win(int n, bool approx2, bool densePass, bool pvOff, bool pvHold);
+bool fl4x3B32On(int n, bool bs16, bool approx2);
+int blk32kPadEnv();
+int blk32kPadDenseMax(bool spatt, bool toma);
+bool blk32kPadOneRule(bool approx2);
+bool blk32kPadOn(int n, bool approx2, bool densePass, bool padPass,
+                 bool spatt, bool toma, bool pvOff, bool pvHold, bool confLast);
+bool blk32kOn(int n, bool smOk, bool approx1, bool approx2, bool bs16,
+              bool densePass, bool padPass, bool spatt, bool toma,
+              bool pvOff, bool pvHold, bool confLast);
+int q16PackedMaxEnv();
+bool q16Packed4k1(int n, bool approx2);
+bool p8Tail16(bool approx2, bool densePass);
+bool q16PackedOn(int n, bool approx1, bool approx2, bool approxManaged, bool bs16,
+                 bool densePass, bool pvOff, bool pvHold);
+}  // namespace fl90_pol
+#endif
+
 inline bool qPackedPadPass();   // (= !SPARSE_PASS, defined with the sparse state below)
 // (claude 01-02) The packed 8-bit queries, their 48-key tail and the second Q slot (flQ8Slots2) go on to 2,048 tokens in dense --approx=2
 // passes: none of the three has a length in it beyond the 4x4 reader's own, 1,408 was where they had been measured. Storage and schedule
 // only, same bytes. GH200 8-bit warm R10 S5 T200, n 4, trunk: 1,458 -1.34 pct, 1,511 -1.52, 1,745 -1.24, 1,965 -1.07 (packing alone
 // -.6 .. -.8, slots alone -.4 .. -.8). 4k + 1 key tiles get the slot only (no packed Q there: 1,808 -.35). Left alone: every other mode, jobs with --spatt or --toma (not tested).
-// AF3_Q8_LONG_MAX=1408: the bound before
+// AF3_Q8_LONG_MAX=1408: the bound before (host logic in common_defaults.cu)
 inline int q8LongMax() {
-  static const int v = getenv("AF3_Q8_LONG_MAX") ? std::max(1408, std::min(2048, atoi(getenv("AF3_Q8_LONG_MAX")))) : 2048;
-  return lfmath::allowApprox2() && qPackedPadPass() && !lfmath::spattRequested() && !lfmath::tomaRequested() ? v : 1408;
+  return fl90_pol::q8LongMax(lfmath::allowApprox2(), qPackedPadPass(), lfmath::spattRequested(), lfmath::tomaRequested());
 }
 // (the 8-bit half of flTail16 below) Keys of the last tile as the 8-bit 4x4 reader's LAST sees them in a dense pass: 17..32 run the 48-key
 // body, which has the packed Q; the planes are written in whole 64-key tiles. AF3_TAIL48_8: bit i = tile counts 4k + i, 0 off
@@ -342,21 +382,15 @@ inline int q8LongMax() {
 // and 4k + 1 tile counts keep their route (400 / 600 / 800 among them); jobs with --spatt or --toma keep 961 (not tested there).
 // AF3_Q_PACKED_MIN=961 restores.
 inline int qPackedMin() {
-  static const int v = getenv("AF3_Q_PACKED_MIN") ? std::max(321, atoi(getenv("AF3_Q_PACKED_MIN"))) : 321;
-  return lfmath::allowApprox2() && !lfmath::spattRequested() && !lfmath::tomaRequested() ? std::min(961, v) : 961;
+  return fl90_pol::qPackedMin(lfmath::allowApprox2(), lfmath::spattRequested(), lfmath::tomaRequested());
 }
 // The 961 in flTail8 below stays, and is measured now: the 48-key promotion of 17..32-key tails at 321..960 is level, same bytes
 // (trunk pct, n 4: 408 +.9, 472 +.3, 600 +.2, 664 +.3, 736 -.3, 864 .0, 928 -.1).
 inline int flTail8(int n) {
-  static const int v = getenv("AF3_TAIL48_8") ? atoi(getenv("AF3_TAIL48_8")) : 13;
-  const int last = (n - 1) % 64 + 1, q = (n + 63) / 64;
-  return ((v >> (q % 4)) & 1) && (q % 4) != 1 && n >= 961 && n <= q8LongMax() && last > 16 && last <= 32 && lfmath::allowApprox2() && qPackedPadPass() ? 48 : last;
+  return fl90_pol::flTail8(n, lfmath::allowApprox2(), qPackedPadPass(), lfmath::spattRequested(), lfmath::tomaRequested());
 }
 inline bool qPackedOn(int n) {
-  static const int lo = getenv("AF3_Q_PACKED") ? atoi(getenv("AF3_Q_PACKED")) : 321;
-  static const bool padOff = getenv("AF3_Q_PACKED_PAD") && atoi(getenv("AF3_Q_PACKED_PAD")) == 0;
-  const bool rows8 = (n & 7) == 0 || (!padOff && lfmath::allowApprox2() && qPackedPadPass());
-  return lo > 0 && n >= lo && n >= qPackedMin() && n <= q8LongMax() && rows8 && ((n + 63) / 64) % 4 != 1 && flTail8(n) > 32;
+  return fl90_pol::qPackedOn(n, lfmath::allowApprox2(), qPackedPadPass(), lfmath::spattRequested(), lfmath::tomaRequested());
 }
 // (fable #664c: L2 eviction hints on the packed Q reader - AF3_Q_HINT 0 off, 1 (default) Q requests evict_first,
 // 2 = 1 + bias requests evict_last; #670: AF3_Q_ORDER 0 off, 1 (default) head-major item order; see streamRows8_4x4K in flash90.cuh)
@@ -371,9 +405,9 @@ inline int biasHintMode() { static const int v = getenv("AF3_B_HINT") ? atoi(get
 // fable-l2part.cu / fable-l2bw.cu); the four-head row-major wave needs ~23.8 MiB a group at 1,200 keys, the pair wave 18.4
 // (ChatGPT's count); at 1,000 keys 20 MiB fit and pairs only cost Q locality. Byte-identical. AF3_H_PAIR = 0 / 1 forces; default
 // 1153..1280 keys)
-inline bool headPairOn(int n) { static const int v = getenv("AF3_H_PAIR") ? atoi(getenv("AF3_H_PAIR")) : -1; return v >= 0 ? v != 0 : (n >= 1153 && n <= 1280); }
+inline bool headPairOn(int n) { return fl90_pol::headPairOn(n); }
 inline int compactQEnv() { static const int v = getenv("AF3_COMPACT_Q") ? atoi(getenv("AF3_COMPACT_Q")) : 3; return v; }
-inline int blk32kEnv() { static const int v = getenv("AF3_BLK32K") ? atoi(getenv("AF3_BLK32K")) : 1; return v; }
+inline int blk32kEnv() { return fl90_pol::blk32kEnv(); }
 inline bool blk32kOnlyEnv() { static const bool v = !(getenv("AF3_BLK32K_ONLY") && !atoi(getenv("AF3_BLK32K_ONLY"))); return v; }
 // (claude q280-q282, 2026-12-20) The upper bound of the HACC stream forms, by precision (at level 2 both 2,048).
 // 16-bit at level 2
@@ -384,12 +418,7 @@ inline bool blk32kOnlyEnv() { static const bool v = !(getenv("AF3_BLK32K_ONLY") 
 // 1,401..1,408 (Fable's map: +41% 8a2 trunk at 1,408 against 1,400) have 1,400's 22 tiles and padded span: both bounds start
 // at 1,408 at every level. AF3_FL_FAST_MAX8=1400 AF3_FL_FAST_MAX16=1400: exactly C158 (the clamps are 1,400); MAX8 above 1,408 scans
 // 16-bit and 8-bit at level >= 1 (allowApprox) go to 2,048 (with qt 25/29 4x4 above 1,408 for 8-bit).
-inline int flFastMax(bool k8) {
-  static const int e8 = getenv("AF3_FL_FAST_MAX8") ? std::max(1400, atoi(getenv("AF3_FL_FAST_MAX8"))) : -1;
-  static const int e16 = getenv("AF3_FL_FAST_MAX16") ? std::max(1400, atoi(getenv("AF3_FL_FAST_MAX16"))) : -1;
-  const int e = k8 ? e8 : e16;
-  return e > 0 ? e : (lfmath::allowApprox() ? 2048 : 1408);
-}
+inline int flFastMax(bool k8) { return fl90_pol::flFastMax(k8, lfmath::allowApprox()); }
 // The 8-bit bound of #195 and the V^T-only tiles (one number for both: flash90 pvHaccPlan, v8tWindow): at level 2 the
 // fast bound (2,048), with the PV8 steps above 1,400 refreshing at c + 4.5, not c + 5.5 (flash90 p.pv8Th, half O and l), and
 // qt 25 / 29 (1,537..1,600, 1,793..1,856) on the 4x4 PV8 form too (s8Q4Mask bits 25 / 29), so no 8-bit job above 1,400 runs
@@ -397,22 +426,14 @@ inline int flFastMax(bool k8) {
 // one process a seed (q290-q297): 1,408 0 / 12 redo (c + 5.5: 5 / 12), 1,536 0 / 6 (3 / 6), 1,600 0 / 6 (2 / 6), 1,800 0 / 3,
 // 2,000 0 / 3; trunk against C158's forms 1,408 3,102 -> 2,257 ms, 1,600 4,430 -> 3,210, 1,800 (v4 5,103) -> 4,896; pLDDT paired
 // +0.91 (1,408), mean +0.95 (1,600). Without #195 (AF3_FL_195_MAX8=1400: 0 redo too) they run 11-14% slower than this
-inline int fl195Max8() {   // (only the override is cached: the default follows the job's level - ChatGPT)
-  static const char* raw = getenv("AF3_FL_195_MAX8");
-  static const int env = raw ? atoi(raw) : 0;
-  return raw ? env : flFastMax(true);
-}
-inline bool p6_16On() {
-  static const bool off = (getenv("AF3_P6_16") && !atoi(getenv("AF3_P6_16"))) ||
-                          (getenv("AF3_P8_16") && !atoi(getenv("AF3_P8_16")));
-  return lfmath::allowApprox2() && !off;
-}
+inline int fl195Max8() { return fl90_pol::fl195Max8(lfmath::allowApprox()); }
+inline bool p6_16On() { return fl90_pol::p6_16On(lfmath::allowApprox2()); }
 // (#789 / #792, Danial Gharaie 1,008) 16-bit level-2 P6 lengths below 1,300 pairing Blk32K + biasT16 + Q16_PACKED:
 // qt=16: 1,000 (SPLIT + Q6) and 1,008 (4x4 RH48); qt=18..20: LAST 33..48 (ROW_HEADS) or LAST 64 (full-tile 4x4; 49..63 excluded).
 // (claude, length generality) Keys of the last tile as the 16-bit 4x4 reader's LAST sees them. The 48-key body has the best form (row heads,
 // Blk32K, packed Q, P6, head pairs); the 32-key body has none of them and costs more a tile. Every plane is written in whole 64-key tiles,
 // so a tail of 17..32 may run as 48: one rule for reader and producers. AF3_TAIL48=0: tails as they are
-inline bool tail48On() { static const bool v = !(getenv("AF3_TAIL48") && !atoi(getenv("AF3_TAIL48"))); return v && p6_16On(); }
+inline bool tail48On() { return fl90_pol::tail48On(lfmath::allowApprox2()); }
 // (fable 01-02) At 19 and 20 query tiles a last tile of 1..16 keys runs as 48 too: its own 16-key body has none of the 48-key
 // body's forms and cost MORE a launch than 48 keys do (GH200 16-bit dense, 1.558 against 1.462 ms at 1,168 / 1,176). At 18 tiles
 // (4k + 2) the 16-key tail has its P8 pair items (p8Tail16) and is as fast as the 48-key body (1,096 +0.2 pct, 1,104 level), so it
@@ -424,29 +445,22 @@ inline bool tail48On() { static const bool v = !(getenv("AF3_TAIL48") && !atoi(g
 // (claude, review) Dense passes only: a 1..16-key tail in a sparse 48-key instance (item lists, masks) was never run, so a pass
 // with sparse attention keeps 17. Writer and reader of a pass see the same flag, as with p8Tail16.
 inline bool tail48DensePass();   // (= !SPARSE_PASS, defined with the sparse state below)
-inline int tail48Min(int q) {
-  static const int env = getenv("AF3_TAIL48_MIN") ? std::max(1, atoi(getenv("AF3_TAIL48_MIN"))) : 0;
-  if (!tail48DensePass()) return 17;
-  return env ? env : (q == 18 ? 17 : 1);
-}
+inline int tail48Min(int q) { return fl90_pol::tail48Min(q, tail48DensePass()); }
 // (fable 01-02, 16 query tiles) 977..992 were never offered the 48-key body (no loss on record: the rule was written for 18..20 tiles),
 // and the C434 length map had 992 dearer than 1,000. A last key tile of 17..32 keys at 16 query tiles takes it now, and with it the
 // packed layout of 993..1,008; tails of 1..16 keys stay out (the 16-tile body masks from its third key block). Dispatch only, equal
 // bytes. GH200 16-bit dense warm trunk against the switch in one binary: 984 -1.3 pct, 988 -1.4. Dense passes only; evaluated dense
 // only. Left alone: 961..976, 1,009..1,024, 17 query tiles, the seven scored lengths. AF3_TAIL48_Q16=0: as before.
-inline bool tail48Q16() { static const bool v = !(getenv("AF3_TAIL48_Q16") && !atoi(getenv("AF3_TAIL48_Q16"))); return v && tail48DensePass(); }
+inline bool tail48Q16() { return fl90_pol::tail48Q16(tail48DensePass()); }
 // (fable 01-02, above 20 query tiles) The promotion ended at 20 tiles because 1,408 tokens was the end of the 16-bit fast forms when
 // it was written: nothing was measured above and no loss is on record. At 4k + 3 and 4k + 0 query tiles from 23 to 32 (1,409..2,048)
 // a short last key tile takes the 48-key body as at 19 / 20; 4k + 2 keeps its pair items and 4k + 1 its own reader, as below 1,408.
 // Dispatch only, equal bytes. GH200 16-bit dense warm trunk against the switch in one binary: 1,440 -2.2 pct, 1,496 -1.8, 1,696 -1.3,
 // 1,952 -1.0, 2,016 -1.1; unaligned 1,433 -0.5 (no Blk32K pad above 1,408); 16-key tail 1,424 -0.6. Dense passes only; evaluated
 // dense only. AF3_TAIL48_LONG=0: as before.
-inline bool tail48Long() { static const bool v = !(getenv("AF3_TAIL48_LONG") && !atoi(getenv("AF3_TAIL48_LONG"))); return v && tail48DensePass(); }
+inline bool tail48Long() { return fl90_pol::tail48Long(tail48DensePass()); }
 inline int flTail16(int n) {
-  const int q = (n + 63) / 64, last = (n - 1) % 64 + 1;
-  const bool q16 = q == 16 && last >= std::max(17, tail48Min(q)) && tail48Q16();
-  const bool ql = q > 20 && q <= 32 && (q % 4 == 3 || q % 4 == 0) && tail48Long();
-  return tail48On() && !PV_HACC_OFF && !PV_HACC_HOLD && ((q >= 18 && (q <= 20 || ql) && last >= tail48Min(q)) || q16) && last <= 32 ? 48 : last;
+  return fl90_pol::flTail16(n, lfmath::allowApprox2(), tail48DensePass(), PV_HACC_OFF, PV_HACC_HOLD);
 }
 // (fable 01-02) A last key tile of 49..63 keys at 18..20 query tiles is in the window too. It ran the 64-key 4x4 body without
 // Blk32K / packed Q / P6 while the full 64-key tile had them, so 1,205 cost more trunk than 1,216 (GH200 16-bit map). The 64-key
@@ -454,27 +468,22 @@ inline int flTail16(int n) {
 // sweep); GH200 16-bit dense warm trunk now, rule against AF3_P6_TAIL64=0 in one binary, equal bytes: 1,137 -0.6 pct, 1,141 -0.6,
 // 1,215 -0.9, 1,272 -0.7. Predicted, not timed: 1,148, 1,265. Left alone: 1,280 (full tile), 17 / 21 / 22 query tiles. Dense
 // passes only (as tail48Min); evaluated dense only. AF3_P6_TAIL64=0: the window before. (Scope review: KITE.)
-inline bool p6Tail64On() {
-  static const bool v = !(getenv("AF3_P6_TAIL64") && !atoi(getenv("AF3_P6_TAIL64")));
-  return v && tail48DensePass();
-}
+inline bool p6Tail64On() { return fl90_pol::p6Tail64On(tail48DensePass()); }
 // (fable 01-02) ...and at 16 query tiles the window no longer asks for n % 8 == 0: 993..1,007 (and 977..991 through flTail16) join
 // 1,000 / 1,008. GH200, same protocol, equal bytes: 997 -0.5 pct trunk, 1,001 -0.5, 1,006 -0.7, 995 -0.1. AF3_P6_PAD16=0: as before.
-inline bool p6Pad16On() { static const bool v = !(getenv("AF3_P6_PAD16") && !atoi(getenv("AF3_P6_PAD16"))); return v && tail48DensePass(); }
+inline bool p6Pad16On() { return fl90_pol::p6Pad16On(tail48DensePass()); }
 inline bool blk32kP6Win(int n) {
-  const int q = (n + 63) / 64, last = flTail16(n);
-  const bool rh = last > 32 && last <= 48;
-  return p6_16On() && ((q == 16 && rh && ((n & 7) == 0 || p6Pad16On())) || (q >= 18 && q <= 20 && (rh || last == 64 || (last > 48 && p6Tail64On()))));
+  return fl90_pol::blk32kP6Win(n, lfmath::allowApprox2(), tail48DensePass(), PV_HACC_OFF, PV_HACC_HOLD);
 }
 // (#802) 16-bit level-2 Blk32K + biasT16 + Q16_PACKED in streamRows16_4x3K<32, true> for n in [785, 800] (8-aligned);
 // AF3_4X3_B32=0 restores stock layout. SXM 700W OB0 R10 ABBA at 800 16a2: trunk -5.50 +- 2.14 ms (6/6), bit-exact.
 inline bool fl4x3B32On(int n) {
 #if defined(AF3_BS16) && !AF3_BS16
-  (void)n; return false;
+  constexpr bool bs16 = false;
 #else
-  static const int env = getenv("AF3_4X3_B32") ? atoi(getenv("AF3_4X3_B32")) : 1;
-  return env > 0 && p6_16On() && n >= 785 && n <= 800 && (n & 7) == 0;
+  constexpr bool bs16 = true;
 #endif
+  return fl90_pol::fl4x3B32On(n, bs16, lfmath::allowApprox2());
 }
 // (fable TEST, AF3_BLK32K_PAD, default 0) The 16-bit Blk32K K / V boxes are indexed by (row group of 4) x head, so the layout
 // was limited to lengths divisible by 4: three of four lengths from the Blk32K floor up fell back to the stock layout (SXM, 16a2:
@@ -483,7 +492,7 @@ inline bool fl4x3B32On(int n) {
 // store one row's slot at a time, so the missing rows' slots of the last group are never written; the readers load them with
 // the box. AF3_BLK32K_PAD_FILL=<byte> fills the last group before every writer launch (poison test only; default: no fill).
 // Level 2 only. Room, compact Q: 256 n^2 + 32,768 * rows4 * T bytes inside the rows' 1,024 n^2.
-inline int blk32kPadEnv() { static const int v = getenv("AF3_BLK32K_PAD") ? atoi(getenv("AF3_BLK32K_PAD")) : 3; return v; }
+inline int blk32kPadEnv() { return fl90_pol::blk32kPadEnv(); }
 inline int blk32kPadFill() { static const int v = getenv("AF3_BLK32K_PAD_FILL") ? (int)strtol(getenv("AF3_BLK32K_PAD_FILL"), nullptr, 0) : -1; return v; }
 inline int blk32kRows(int n) { return (n + 3) & ~3; }
 inline bool blk32kPadPass();   // (= SPARSE_PASS, defined with the sparse state below)
@@ -515,40 +524,15 @@ inline bool blk32kPadPass();   // (= SPARSE_PASS, defined with the sparse state 
 // pairs < 3 A between chains 3 -> 6 over 20 samples. Dense level-2 jobs only; --spatt / --toma keep 1,408. Never above 3,071: the packed
 // rows need whole calls (flash90.cuh, useBlk32k: at == 0 && r == n) and auto slices start at 3,072. =1408: as before.
 inline int blk32kPadDenseMax() {
-  static const char* raw = getenv("AF3_BLK32K_PAD_DENSE_MAX");
-  static const int v = raw ? atoi(raw) : 0;
-  return raw ? v : (lfmath::spattRequested() || lfmath::tomaRequested() ? 1408 : 2048);
+  return fl90_pol::blk32kPadDenseMax(lfmath::spattRequested(), lfmath::tomaRequested());
 }
 inline bool blk32kPadOneRule() {   // (only with the default tail and floor: under AF3_TAIL48=0 or AF3_BLK32K != 1 the previous rule)
-  static const bool v = !(getenv("AF3_BLK32K_PAD_ONE") && !atoi(getenv("AF3_BLK32K_PAD_ONE")));
-  return v && tail48On() && blk32kEnv() == 1;
+  return fl90_pol::blk32kPadOneRule(lfmath::allowApprox2());
 }
 inline bool blk32kPadOn(int n) {
-  if (blk32kPadEnv() <= 0 || (n & 3) == 0 || n < 256 || !lfmath::allowApprox2()) return false;
-  static const bool denseShort16Ok =
-      !(getenv("AF3_FL_SHORT16_4X3") && !atoi(getenv("AF3_FL_SHORT16_4X3"))) &&
-      !(getenv("AF3_FL_S16_RH") && !atoi(getenv("AF3_FL_S16_RH"))) &&
-      !(getenv("AF3_FL_4X4") && atoi(getenv("AF3_FL_4X4")) != 0) &&
-      !(getenv("AF3_FL_4X3") && !atoi(getenv("AF3_FL_4X3"))) &&
-      !getenv("AF3_FL_S16_EF") &&
-      !getenv("AF3_FL_PV_HACC") &&
-      !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
-  if (blk32kPadOneRule()) {
-    const bool denseAll = blk32kPadEnv() >= 3 && denseShort16Ok && n <= blk32kPadDenseMax() &&
-                          !PV_HACC_OFF && !PV_HACC_HOLD && !CONF_LAST_BLOCK;
-    if (!blk32kPadPass() && !denseAll) return false;
-  } else {
-    const bool denseShort16 = (blk32kPadEnv() >= 3) && denseShort16Ok && n >= 1300 && n <= 1408 &&
-                              (((n - 1) % 64) + 1) <= 16 && (((n + 63) / 64) % 4) == 2 &&
-                              !PV_HACC_OFF && !PV_HACC_HOLD && !CONF_LAST_BLOCK;
-    // (the 48-key form reads partial row groups as well: same pad)
-    const int qP = (n + 63) / 64, lP = flTail16(n);
-    const bool dense48 = blk32kPadEnv() >= 3 && denseShort16Ok && tail48On() && qP >= 18 && qP <= 20 && lP > 32 && lP <= 48 &&
-                         !PV_HACC_OFF && !PV_HACC_HOLD && !CONF_LAST_BLOCK;
-    if (!blk32kPadPass() && !denseShort16 && !dense48) return false;
-  }
-  const size_t T = (size_t)(n + 63) / 64;
-  return (size_t)256 * n * n + (size_t)32768 * blk32kRows(n) * T <= (size_t)1024 * n * n;
+  return fl90_pol::blk32kPadOn(n, lfmath::allowApprox2(), tail48DensePass(), blk32kPadPass(),
+                               lfmath::spattRequested(), lfmath::tomaRequested(),
+                               PV_HACC_OFF, PV_HACC_HOLD, CONF_LAST_BLOCK);
 }
 inline bool blk32kOn(int n) {
   static const bool ok = [] {
@@ -557,14 +541,19 @@ inline bool blk32kOn(int n) {
     int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev));
     return s >= 114;
   }();
-  const int v = blk32kEnv();
-  const int minN = (v >= 2) ? 769 : (lfmath::allowApprox() ? 1300 : 1200);
-  return v > 0 && ok && ((n & 3) == 0 || blk32kPadOn(n)) && (n >= minN || blk32kP6Win(n) || fl4x3B32On(n)) && n <= flFastMax(false);
+#if defined(AF3_BS16) && !AF3_BS16
+  constexpr bool bs16 = false;
+#else
+  constexpr bool bs16 = true;
+#endif
+  return fl90_pol::blk32kOn(n, ok, lfmath::allowApprox(), lfmath::allowApprox2(), bs16,
+                            tail48DensePass(), blk32kPadPass(), lfmath::spattRequested(), lfmath::tomaRequested(),
+                            PV_HACC_OFF, PV_HACC_HOLD, CONF_LAST_BLOCK);
 }
 // (fable, side check above 1,408 tokens 12-30: the packed 16-bit Q stopped at 1,408 by its own bound while Blk32K itself runs to
 // flFastMax (2,048). Same buffer size as the unpacked form (256 n^2 bytes), byte-identical output on the measured cases; GH200 16a2
 // sparse warm trunk 1,472 -.78 pct, 1,536 -.73, 1,664 -.73. AF3_Q16_PACKED_MAX=1408: the old bound)
-inline int q16PackedMaxEnv() { static const int v = getenv("AF3_Q16_PACKED_MAX") ? atoi(getenv("AF3_Q16_PACKED_MAX")) : 2048; return v; }
+inline int q16PackedMaxEnv() { return fl90_pol::q16PackedMaxEnv(); }
 // 16-bit head-major packed Q (SW64) for streamRows16_4x4K (port of NEON a5331177):
 // SXM 700W OB0 R10 ABBA at 1,400 (--approx=2 --no-fp8, 0/6 .cif diffs): -21.20 ms total (-22.85 ms trunk).
 // Preflight checks streamRows16_4x4K consumer eligibility (like biasT16Takes) so runtime overrides cannot
@@ -581,27 +570,15 @@ inline bool p8Tail16();         // (defined with the sparse state below)
 // packed-Q form (outside fl4x3B32On). With a last key tile of 49..64 keys such a length runs the 4x4 reader (flash90.cuh
 // avoid4x3L64, level 2), which reads packed Q at every other tile count: same rule there now. GH200 16-bit dense R10 warm trunk,
 // equal bytes: 1,344 -0.5..-1.1 pct, 1,333 -0.8, 1,600 -0.5 (1,088 / 832 / 576 unchanged). AF3_Q16_PK_4K1=0: as before.
-inline bool q16Packed4k1(int n) {
-  static const bool on = !(getenv("AF3_Q16_PK_4K1") && !atoi(getenv("AF3_Q16_PK_4K1")));
-  return on && (n - 1) % 64 >= 48 && lfmath::allowApprox2();
-}
+inline bool q16Packed4k1(int n) { return fl90_pol::q16Packed4k1(n, lfmath::allowApprox2()); }
 inline bool q16PackedOn(int n) {
-  static const char* raw = getenv("AF3_Q16_PACKED");
-  static const int lo = raw ? atoi(raw) : 1281;
-  static const bool ok = [] {
-    for (const char* e : { "AF3_FL_4X3", "AF3_FL_4X4", "AF3_FL_PER", "AF3_FL_S16_4X2", "AF3_FL_LB", "AF3_FL_PV_HACC", "AF3_FL_S16_EF",
-                           "AF3_FL_192S", "AF3_FL_195", "AF3_FL_246", "AF3_FL_EX2", "AF3_FL_S16_RH", "AF3_BLK32K_RH" })
-      if (getenv(e)) return false;
-    return true;
-  }();
-  const int qt1 = (n + 63) / 64;
-  // (claude #718: 4k + 2 query tiles with a last key tile of 1..16 run streamRows16_4x3K, which has no packed-Q reader: flash90.cuh
-  // short16To4x3. Excluded here by length alone, whatever the threshold override says)
-  if ((qt1 % 4) == 2 && (n - 1) % 64 < 16 && !p8Tail16()) return false;      // (the 4x3 detour reads no packed Q; P8 items do)
-  const bool rhP6 = !raw && (blk32kP6Win(n) || fl4x3B32On(n));
-  return ok && lfmath::approxManaged() && !PV_HACC_OFF && !PV_HACC_HOLD &&
-         ((lo > 0 && n >= lo && n >= 1089 && qt1 != 16) || rhP6) &&
-         n <= q16PackedMaxEnv() && n <= flFastMax(false) && ((n & 7) == 0 || blk32kPadEnv() >= 2) && ((qt1 % 4) != 1 || fl4x3B32On(n) || q16Packed4k1(n));   // (fable TEST: pad value 2)
+#if defined(AF3_BS16) && !AF3_BS16
+  constexpr bool bs16 = false;
+#else
+  constexpr bool bs16 = true;
+#endif
+  return fl90_pol::q16PackedOn(n, lfmath::allowApprox(), lfmath::allowApprox2(), lfmath::approxManaged(), bs16,
+                               tail48DensePass(), PV_HACC_OFF, PV_HACC_HOLD);
 }
 // (#1122 BIO-RAT Q8E4, 16-bit --approx=2 --no-fp8: store pre-scaled Q in E4M3, decoded to FP16 before every product;
 //  AF3_Q8_E4M3=0 disables. Set by toutGin90K/goutgGin90K when HACC writes E4M3 Q, consumed and cleared by flash90::runR.
@@ -724,8 +701,7 @@ inline int orbitJoin(int n) {
 
 inline bool blk32kPadPass() { return SPARSE_PASS; }
 inline bool p8Tail16() {
-  static const bool v = !(getenv("AF3_P8_TAIL16") && !atoi(getenv("AF3_P8_TAIL16"))) && !(getenv("AF3_FL_P8") && !atoi(getenv("AF3_FL_P8")));
-  return v && lfmath::allowApprox2() && !SPARSE_PASS;
+  return fl90_pol::p8Tail16(lfmath::allowApprox2(), !SPARSE_PASS);
 }
 inline bool qPackedPadPass() { return !SPARSE_PASS; }
 inline bool tail48DensePass() { return !SPARSE_PASS; }
