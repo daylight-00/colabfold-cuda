@@ -9,7 +9,7 @@ following are verified unchanged since the dependency list was recorded:
     dependency) and every -I/-isystem/-iquote/CPATH search directory (so any newly added
     shadowing header or deleted file immediately forces a fresh `nvcc -M`)
   - every file in the recorded dependency list: regular file present, size and mtime_ns
-    unchanged (or, if size/mtime moved or the file was modified recently, exact SHA-256
+    unchanged (or, if size/mtime moved or mtime/ctime is recent, exact SHA-256
     verified identical — handling touched-but-equal files without invoking `nvcc -M`)
 
 Any mismatch, missing file, new directory entry, options-file flag, or error returns
@@ -339,6 +339,9 @@ def cmd_check(cache_path, src, out_path, meta, argv):
         need_hash = (
             st.st_size != size
             or st.st_mtime_ns != mtime_ns
+            # An archive can restore the old mtime on a same-size edit. On Unix
+            # ctime still advances, so rehash instead of failing every pre-link check.
+            or st.st_ctime_ns >= saved_ns - RECENT_NS
             or st.st_mtime_ns >= saved_ns - RECENT_NS
             or abs(now_ns - st.st_mtime_ns) < RECENT_NS
         )
